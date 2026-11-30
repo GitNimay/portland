@@ -8,6 +8,7 @@ import app.portland.data.R2
 import app.portland.data.Reminders
 import app.portland.data.Store
 import app.portland.data.Sync
+import app.portland.data.Updater
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -40,6 +41,7 @@ class App : Application(), SingletonImageLoader.Factory {
             Sync.schedule(this@App) // pulls anything added from another install
             Captions.schedule(this@App) // finishes descriptions interrupted by a process death
             Reminders.ensureScheduled(this@App) // arms the randomized daytime reminder chain
+            Updater.schedule(this@App) // downloads new builds in the background, ready before the app is opened
             indexColors() // colour-tags pins saved before colour search existed
         }
     }

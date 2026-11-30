@@ -36,7 +36,7 @@ class R2LiveTest {
         client.putBytes(key, bytes, "text/plain")
         try {
             assertArrayEquals(bytes, client.get(key))
-            assertEquals(listOf(key), client.list("portland-live-test/").map { it.first }.filter { it == key })
+            assertEquals(listOf(key), client.list("portland-live-test/").map { it.key }.filter { it == key })
         } finally {
             client.delete(key)
         }

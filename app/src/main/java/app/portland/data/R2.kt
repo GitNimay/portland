@@ -63,6 +63,9 @@ data class R2Config(
     }
 }
 
+/** One object in a bucket listing: its key, last-modified time (epoch ms) and size in bytes. */
+data class R2Object(val key: String, val modified: Long, val size: Long = 0L)
+
 /** An S3 call that came back with an HTTP error; [code] tells a bad key (401/403) from the rest. */
 class R2Exception(val code: Int, message: String) : IOException(message)
 
@@ -181,9 +184,9 @@ class R2Client(val config: R2Config, val endpoint: HttpUrl = R2Config.endpoint(c
         }
     }
 
-    /** Every object under [prefix] with its last-modified time (epoch ms), following pagination. */
-    suspend fun list(prefix: String): List<Pair<String, Long>> = withContext(Dispatchers.IO) {
-        val out = ArrayList<Pair<String, Long>>()
+    /** Every object under [prefix] with its last-modified time and size, following pagination. */
+    suspend fun list(prefix: String): List<R2Object> = withContext(Dispatchers.IO) {
+        val out = ArrayList<R2Object>()
         var token: String? = null
         do {
             val url = endpoint.newBuilder()
@@ -261,16 +264,21 @@ object R2 {
 private val CONTENTS_REGEX = Regex("<Contents>(.*?)</Contents>", RegexOption.DOT_MATCHES_ALL)
 private val KEY_REGEX = Regex("<Key>([^<]*)</Key>")
 private val LAST_MODIFIED_REGEX = Regex("<LastModified>([^<]*)</LastModified>")
+private val SIZE_REGEX = Regex("<Size>([^<]*)</Size>")
 private val TRUNCATED_REGEX = Regex("<IsTruncated>([^<]*)</IsTruncated>")
 private val NEXT_TOKEN_REGEX = Regex("<NextContinuationToken>([^<]*)</NextContinuationToken>")
 private val WS_REGEX = Regex("\\s+")
 
-/** One ListObjectsV2 page: (key, lastModified ms) pairs, and the continuation token when there are more. */
-internal fun parseList(xml: String): Pair<List<Pair<String, Long>>, String?> {
+/** One ListObjectsV2 page: its objects, and the continuation token when there are more. */
+internal fun parseList(xml: String): Pair<List<R2Object>, String?> {
     val items = CONTENTS_REGEX.findAll(xml).mapNotNull { m ->
         val body = m.groupValues[1]
         val key = KEY_REGEX.find(body)?.groupValues?.get(1)?.xmlUnescape() ?: return@mapNotNull null
-        key to (LAST_MODIFIED_REGEX.find(body)?.groupValues?.get(1)?.let { Instant.parse(it).toEpochMilli() } ?: 0L)
+        R2Object(
+            key,
+            LAST_MODIFIED_REGEX.find(body)?.groupValues?.get(1)?.let { Instant.parse(it).toEpochMilli() } ?: 0L,
+            SIZE_REGEX.find(body)?.groupValues?.get(1)?.trim()?.toLongOrNull() ?: 0L,
+        )
     }.toList()
     val more = TRUNCATED_REGEX.find(xml)?.groupValues?.get(1) == "true"
     return items to if (more) NEXT_TOKEN_REGEX.find(xml)?.groupValues?.get(1)?.xmlUnescape() else null

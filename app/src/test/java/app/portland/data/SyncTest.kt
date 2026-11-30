@@ -15,12 +15,12 @@ class SyncTest {
             deleted = mapOf("gone" to 5L),
         )
         val objects = listOf(
-            "media/live.jpg" to now, "thumbs/live.webp" to now - 9 * day, // in use
-            "media/local.mp4" to now, // still being uploaded by this install
-            "media/gone.png" to now, "thumbs/gone.webp" to now, // tombstoned: immediately
-            "media/fresh.jpg" to now - 1000, // another install may be mid-upload
-            "media/old.jpg" to now - 2 * day, // nobody claims it
-            "media/live.png" to now - 2 * day, // a stale copy under an old extension
+            R2Object("media/live.jpg", now), R2Object("thumbs/live.webp", now - 9 * day), // in use
+            R2Object("media/local.mp4", now), // still being uploaded by this install
+            R2Object("media/gone.png", now), R2Object("thumbs/gone.webp", now), // tombstoned: immediately
+            R2Object("media/fresh.jpg", now - 1000), // another install may be mid-upload
+            R2Object("media/old.jpg", now - 2 * day), // nobody claims it
+            R2Object("media/live.png", now - 2 * day), // a stale copy under an old extension
         )
         assertEquals(listOf("media/gone.png", "thumbs/gone.webp", "media/old.jpg", "media/live.png"), orphans(lib, objects, now))
     }
@@ -32,7 +32,7 @@ class SyncTest {
             <Contents><Key>thumbs/c.webp</Key><LastModified>2026-01-02T03:04:06.000Z</LastModified></Contents>
             <NextContinuationToken>abc/+=</NextContinuationToken></ListBucketResult>"""
         val (items, token) = parseList(xml)
-        assertEquals(listOf("media/a&b.jpg" to 1767323045000L, "thumbs/c.webp" to 1767323046000L), items)
+        assertEquals(listOf(R2Object("media/a&b.jpg", 1767323045000L, 1), R2Object("thumbs/c.webp", 1767323046000L, 0)), items)
         assertEquals("abc/+=", token)
         assertNull(parseList("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>").second)
     }

@@ -121,7 +121,7 @@ class R2ClientTest {
                     "<LastModified>2026-01-01T00:00:01.000Z</LastModified></Contents></ListBucketResult>",
             ).build())
             val c = R2Client(config, s3.url("/b"), OkHttpClient())
-            assertEquals(listOf("media/a.jpg", "media/b.jpg"), runBlocking { c.list("media/") }.map { it.first })
+            assertEquals(listOf("media/a.jpg", "media/b.jpg"), runBlocking { c.list("media/") }.map { it.key })
             s3.takeRequest()
             assertEquals("t/2", s3.takeRequest().url.queryParameter("continuation-token"))
         }

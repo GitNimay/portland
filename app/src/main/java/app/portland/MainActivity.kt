@@ -52,11 +52,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        // Look for a newer CI build on every return to the app, and every 15 minutes while it stays open.
+        // Look for a newer CI build on every return to the app, and every 15 minutes while it stays open. The check
+        // runs in WorkManager, so leaving the app mid-download does not lose it; a build already downloaded shows at once.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                Updater.restore(applicationContext)
                 while (true) {
-                    Updater.check(applicationContext)
+                    Updater.checkSoon(applicationContext)
                     delay(15.minutes)
                 }
             }

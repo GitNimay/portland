@@ -69,6 +69,8 @@ R2 has to be turned on in the Cloudflare dashboard once (it has a free tier). Pe
 - **Keep copies on this phone** on: a backup. Every pin stays on the phone and a copy goes to R2.
 - **This phone**: downloads anything that is only in R2, then stops using it. The bucket is left as it is.
 
+Settings → Storage shows how many GB of pins the bucket holds next to **Cloudflare R2**. It is counted from the bucket listing sync already does, and climbs as each pin uploads.
+
 The keys are sealed with an Android Keystore key and are never backed up. AI descriptions run on Workers AI in the same account when the token allows it.
 
 To test against a real bucket: `PORTLAND_CF_TOKEN=<token> PORTLAND_CF_ACCOUNT=<account id> ./gradlew :app:testDebugUnitTest --tests '*R2LiveTest*'`.

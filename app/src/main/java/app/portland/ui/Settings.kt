@@ -86,6 +86,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.portland.BuildConfig
 import app.portland.R
 import app.portland.data.Cloud
+import app.portland.data.CloudPolicy
 import app.portland.data.Prefs
 import app.portland.data.Reminders
 import app.portland.data.ThemeMode
@@ -137,6 +138,8 @@ fun SettingsSheet(onDismiss: () -> Unit) {
         onDispose { lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(Unit) { cacheBytes = imageCacheBytes(context) }
+    // Recount R2 once per open (and per bucket); sync keeps it current while open.
+    LaunchedEffect(cloud.config?.identity) { if (cloud.connected) Cloud.refreshStored(context) }
 
     val requestPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
@@ -296,7 +299,19 @@ fun SettingsSheet(onDismiss: () -> Unit) {
                         haptics.play(Fx.Tick)
                         if (cloud.connected) showBucket = true else setupOpen = true
                     },
-                ) { CheckCircle(cloud.connected, green) }
+                ) {
+                    val stored = cloud.storedBytes
+                    if (cloud.connected && stored != null) {
+                        Text(
+                            CloudPolicy.formatGb(stored),
+                            style = Type.body.digits(),
+                            color = p.ink3,
+                            maxLines = 1,
+                            modifier = Modifier.padding(end = 10.dp),
+                        )
+                    }
+                    CheckCircle(cloud.connected, green)
+                }
                 if (cloud.connected) {
                     RowDivider()
                     SettingsRow(

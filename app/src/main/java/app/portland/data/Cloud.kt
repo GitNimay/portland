@@ -2,6 +2,7 @@ package app.portland.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.work.WorkManager
 import app.portland.store
 import kotlinx.coroutines.CancellationException
@@ -10,7 +11,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 /**
  * Where pins live, as Google Photos does it:
@@ -27,6 +30,8 @@ data class CloudState(
     val nudgeAfter: Long = 0L,
     /** Pins downloading to this phone before it stops using R2. */
     val moving: Transfer? = null,
+    /** Bytes of pins (media + thumbnails) in the bucket; null until first counted. */
+    val storedBytes: Long? = null,
 ) {
     val connected get() = config != null
 }
@@ -46,6 +51,27 @@ object CloudPolicy {
     /** Pins that live only in R2 and must come to this phone (backup mode, or before leaving R2). */
     fun toFetch(pins: List<Pin>, hasLocal: (Pin) -> Boolean) = pins.filter { it.synced && !hasLocal(it) }
 
+    /** Where pins live in the bucket: media and thumbnails. */
+    val PREFIXES = listOf("media/", "thumbs/")
+
+    /** Bytes the bucket holds in [objects], leaving out [gone] (keys being deleted right now). */
+    fun storedBytes(objects: List<R2Object>, gone: Collection<String> = emptySet()): Long {
+        val skip = gone.toHashSet()
+        return objects.sumOf { if (it.key in skip) 0L else it.size }
+    }
+
+    /** Storage as gigabytes (10^9 bytes, as Cloudflare bills it): "0.42 GB", "12.5 GB", "< 0.01 GB". */
+    fun formatGb(bytes: Long, locale: Locale = Locale.getDefault()): String {
+        val gb = bytes / 1e9
+        return when {
+            bytes <= 0L -> String.format(locale, "%.0f GB", 0.0)
+            gb < 0.005 -> String.format(locale, "< %.2f GB", 0.01)
+            gb < 10 -> String.format(locale, "%.2f GB", gb)
+            gb < 100 -> String.format(locale, "%.1f GB", gb)
+            else -> String.format(locale, "%.0f GB", gb)
+        }
+    }
+
     /**
      * A different bucket than last time: every pin this phone holds uploads to it, and deletions queued for
      * the old bucket are dropped. Pins with no phone copy keep their flag; they are only in the old bucket.
@@ -63,6 +89,7 @@ object Cloud {
     private const val KEY_NUDGE_NEVER = "nudge_never"
     private const val KEY_NUDGE_AFTER = "nudge_after"
     private const val KEY_LAST_BUCKET = "last_bucket"
+    private const val KEY_STORED_BYTES = "stored_bytes"
 
     private val lock = Any()
     @Volatile private var prefs: SharedPreferences? = null
@@ -88,6 +115,7 @@ object Cloud {
                 keepLocal = p.getBoolean(KEY_KEEP_LOCAL, false),
                 nudgeNever = p.getBoolean(KEY_NUDGE_NEVER, false),
                 nudgeAfter = p.getLong(KEY_NUDGE_AFTER, 0L),
+                storedBytes = if (config != null && p.contains(KEY_STORED_BYTES)) p.getLong(KEY_STORED_BYTES, 0L) else null,
             )
             prefs = p // published last: non-null means the state above is loaded
         }
@@ -109,10 +137,11 @@ object Cloud {
                 .putString(KEY_CONFIG, Vault.seal(config.toJson()))
                 .putBoolean(KEY_KEEP_LOCAL, keepLocal)
                 .putString(KEY_LAST_BUCKET, config.identity)
+                .also { if (!sameBucket) it.remove(KEY_STORED_BYTES) }
                 .commit()
         }
         R2.configure(config)
-        _state.update { it.copy(config = config, keepLocal = keepLocal) }
+        _state.update { it.copy(config = config, keepLocal = keepLocal, storedBytes = it.storedBytes.takeIf { sameBucket }) }
         if (!sameBucket) {
             val local = withContext(Dispatchers.IO) { store.library.value.pins.filter { store.mediaFile(it).exists() }.mapTo(HashSet()) { it.id } }
             store.update(sync = false) { lib -> CloudPolicy.forNewBucket(lib) { it.id in local } }
@@ -164,11 +193,37 @@ object Cloud {
         }
         WorkManager.getInstance(app).cancelUniqueWork(Sync.WORK)
         // The last bucket is remembered: reconnecting the same one later uploads only what is new.
-        withContext(Dispatchers.IO) { prefs(app).edit().remove(KEY_CONFIG).commit() }
+        withContext(Dispatchers.IO) { prefs(app).edit().remove(KEY_CONFIG).remove(KEY_STORED_BYTES).commit() }
         R2.configure(null)
-        _state.update { it.copy(config = null) }
+        _state.update { it.copy(config = null, storedBytes = null) }
         store.forgetModels()
         return 0
+    }
+
+    /** Records the bucket's pin storage, counted from a listing. */
+    fun setStored(context: Context, bytes: Long) {
+        prefs(context).edit().putLong(KEY_STORED_BYTES, bytes).apply()
+        _state.update { it.copy(storedBytes = bytes) }
+    }
+
+    /** Adds an upload to the count at once, so the number climbs as pins go up; the next listing settles it. */
+    fun addStored(context: Context, bytes: Long) {
+        if (bytes <= 0L) return
+        val total = _state.updateAndGet { s -> s.storedBytes?.let { s.copy(storedBytes = it + bytes) } ?: s }.storedBytes ?: return
+        prefs(context).edit().putLong(KEY_STORED_BYTES, total).apply()
+    }
+
+    /** Recounts the bucket's pin storage: one LIST per 1,000 objects. Keeps the last count when offline. */
+    suspend fun refreshStored(context: Context) {
+        if (!R2.enabled) return
+        try {
+            val objects = CloudPolicy.PREFIXES.flatMap { R2.list(it) }
+            if (R2.enabled) setStored(context, CloudPolicy.storedBytes(objects))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("Cloud", "could not count R2 storage", e)
+        }
     }
 
     fun snoozeNudge(context: Context, now: Long = System.currentTimeMillis()) {

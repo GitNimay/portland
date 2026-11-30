@@ -75,7 +75,9 @@ class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             if (!media.exists()) continue // gone (or still importing); a later run retries
             val type = pin.mimeType
             R2.put(pin.mediaKey, media, type)
-            store.thumbFile(pin).takeIf { it.exists() }?.let { R2.put(pin.thumbKey, it, "image/webp") }
+            val thumb = store.thumbFile(pin).takeIf { it.exists() }
+            thumb?.let { R2.put(pin.thumbKey, it, "image/webp") }
+            Cloud.addStored(applicationContext, media.length() + (thumb?.length() ?: 0L))
 
             var gone = false
             store.update(sync = false) { lib ->
@@ -156,19 +158,22 @@ class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
      */
     private suspend fun sweepOrphans(store: Store) {
         val lib = store.library.value
-        val stale = orphans(lib, R2.list("media/") + R2.list("thumbs/"), System.currentTimeMillis())
+        val objects = CloudPolicy.PREFIXES.flatMap { R2.list(it) }
+        val stale = orphans(lib, objects, System.currentTimeMillis())
         for (key in stale) R2.delete(key)
         if (stale.isNotEmpty()) Log.i("Sync", "swept ${stale.size} orphaned objects")
+        // The same listing settles the storage count, so keeping it exact costs no extra request.
+        Cloud.setStored(applicationContext, CloudPolicy.storedBytes(objects, gone = stale))
     }
 }
 
 private const val ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000L
 
-/** R2 keys in [objects] (key, lastModified) that no pin in [lib] uses and that are safe to delete [now]. */
-internal fun orphans(lib: Library, objects: List<Pair<String, Long>>, now: Long): List<String> {
+/** R2 keys in [objects] that no pin in [lib] uses and that are safe to delete [now]. */
+internal fun orphans(lib: Library, objects: List<R2Object>, now: Long): List<String> {
     val live = lib.pins.flatMapTo(HashSet()) { listOf(it.mediaKey, it.thumbKey) }
     return objects.filter { (key, modified) ->
         val id = key.substringAfterLast('/').substringBeforeLast('.')
         key !in live && (id in lib.deleted || now - modified > ORPHAN_GRACE_MS)
-    }.map { it.first }
+    }.map { it.key }
 }

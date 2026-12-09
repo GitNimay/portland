@@ -3,6 +3,13 @@ package app.portland.data
 import android.content.Context
 import android.util.Log
 import android.webkit.MimeTypeMap
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -13,18 +20,25 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Downloads the video behind a page link (YouTube, X, Instagram, TikTok, Reddit, Vimeo… anything yt-dlp knows)
  * as one mp4 with sound, on the phone itself. yt-dlp is bundled with its own Python and ffmpeg, and refreshes
- * itself daily because sites change faster than app releases.
+ * itself daily (in [YtDlpUpdateWorker], never inside a download) because sites change faster than app releases.
  */
 object Video {
     private val setup = Mutex()
-    private val updateLock = Mutex()
+    // Held briefly by each yt-dlp run to register itself, and by the updater for the whole update, so a run
+    // never starts while yt-dlp's files are being replaced and an update never starts while a run is going.
+    private val gate = Mutex()
+    private val running = AtomicInteger()
     @Volatile private var ready = false
     private const val UPDATE_EVERY_MS = 24 * 60 * 60 * 1000L
+    private const val GATE_WAIT_MS = 30_000L
     // Up to 1080p, H.264 + AAC first: every phone decodes it in hardware (YouTube otherwise picks AV1 or VP9).
     private const val SORT = "res:1080,vcodec:h264,acodec:aac,ext:mp4:m4a"
 
@@ -73,21 +87,27 @@ object Video {
             extractorArgs?.let { addOption("--extractor-args", it) }
             addOption("--write-thumbnail") // the site's own cover, used as the pin's preview
             addOption("--no-mtime")
+            addOption("--concurrent-fragments", "4") // parallel HLS/DASH fragments
+            addOption("--socket-timeout", "20") // a stalled connection fails instead of hanging the job
+            addOption("--retries", "5")
+            addOption("--fragment-retries", "5")
             addOption("-o", File(dir, "%(id).80s.%(ext)s").path)
         }
         // Use the per-link UUID directory name when nested under links/<uuid>/video so concurrent downloads never collide.
         val id = dir.parentFile?.name ?: dir.name
-        val error = coroutineScope {
-            // execute() blocks until yt-dlp exits; await() keeps this cancellable, and a cancel kills the process.
-            val job = async(Dispatchers.IO) {
-                runCatching { YoutubeDL.getInstance().execute(request, id, null) }.exceptionOrNull()
-                    ?.let { e -> e.message?.lineSequence()?.lastOrNull { it.startsWith("ERROR") } ?: e.message.orEmpty() }
-            }
-            try {
-                job.await()
-            } catch (e: CancellationException) {
-                YoutubeDL.getInstance().destroyProcessById(id)
-                throw e
+        val error = exclusive {
+            coroutineScope {
+                // execute() blocks until yt-dlp exits; await() keeps this cancellable, and a cancel kills the process.
+                val job = async(Dispatchers.IO) {
+                    runCatching { YoutubeDL.getInstance().execute(request, id, null) }.exceptionOrNull()
+                        ?.let { e -> e.message?.lineSequence()?.lastOrNull { it.startsWith("ERROR") } ?: e.message.orEmpty() }
+                }
+                try {
+                    job.await()
+                } catch (e: CancellationException) {
+                    YoutubeDL.getInstance().destroyProcessById(id)
+                    throw e
+                }
             }
         }
         if (error != null) {
@@ -105,36 +125,73 @@ object Video {
         return Downloaded(file, mime, cover) to ""
     }
 
-    /** Unpacks Python and ffmpeg on first use, and updates yt-dlp at most once a day without blocking parallel downloads. */
-    private suspend fun prepare(context: Context) {
-        val app = context.applicationContext
-        if (!ready) {
-            setup.withLock {
-                if (!ready) {
-                    withContext(Dispatchers.IO) {
-                        YoutubeDL.getInstance().init(app)
-                        FFmpeg.getInstance().init(app)
-                    }
-                    ready = true
-                }
-            }
+    /** Starts unpacking Python and ffmpeg now, so a link's first video does not wait for it. Cheap once done. */
+    suspend fun warm(context: Context) = prepare(context)
+
+    /** Keeps yt-dlp fresh in the background, on its own schedule instead of inside a download. Cheap to call again. */
+    fun scheduleUpdate(context: Context) {
+        val request = PeriodicWorkRequestBuilder<YtDlpUpdateWorker>(24, TimeUnit.HOURS)
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).setRequiresBatteryNotLow(true).build())
+            .build()
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork("ytdlp-update", ExistingPeriodicWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * Runs [block] (one yt-dlp process) counted as running, waiting first only while an update holds the gate. An
+     * update stuck on a dead connection must not hold every link up: past [GATE_WAIT_MS] it is still fetching, not
+     * replacing files (that takes a moment), so the run goes ahead.
+     */
+    private suspend fun <T> exclusive(block: suspend () -> T): T {
+        var counted = false // set inside: a timeout can land just after the count, and it must happen only once
+        withTimeoutOrNull(GATE_WAIT_MS) { gate.withLock { running.incrementAndGet(); counted = true } }
+        if (!counted) running.incrementAndGet()
+        try {
+            return block()
+        } finally {
+            running.decrementAndGet()
         }
-        val stamp = File(app.noBackupFilesDir, "ytdlp-updated")
-        if (System.currentTimeMillis() - stamp.lastModified() > UPDATE_EVERY_MS && updateLock.tryLock()) {
-            try {
-                if (System.currentTimeMillis() - stamp.lastModified() > UPDATE_EVERY_MS) {
-                    withContext(Dispatchers.IO) {
-                        // A failed update keeps the copy we have; the next link tries again.
-                        runCatching { YoutubeDL.getInstance().updateYoutubeDL(app, YoutubeDL.UpdateChannel.STABLE) }
-                            .onSuccess { stamp.writeText(it?.name.orEmpty()) }
-                            .onFailure { Log.w("Video", "yt-dlp update failed", it) }
-                    }
+    }
+
+    /** Unpacks Python and ffmpeg once per process; cheap after that. */
+    private suspend fun prepare(context: Context) {
+        if (ready) return
+        val app = context.applicationContext
+        setup.withLock {
+            if (!ready) {
+                withContext(Dispatchers.IO) {
+                    YoutubeDL.getInstance().init(app)
+                    FFmpeg.getInstance().init(app)
                 }
-            } finally {
-                updateLock.unlock()
+                ready = true
             }
         }
     }
+
+    /**
+     * Updates yt-dlp at most once a day. Returns false when a download is running (try again later: the update
+     * replaces yt-dlp's files, which a live process must not see), true when done or not due.
+     */
+    internal suspend fun update(context: Context): Boolean {
+        prepare(context)
+        val app = context.applicationContext
+        val stamp = File(app.noBackupFilesDir, "ytdlp-updated")
+        if (System.currentTimeMillis() - stamp.lastModified() <= UPDATE_EVERY_MS) return true
+        return gate.withLock {
+            if (running.get() > 0) return@withLock false
+            withContext(Dispatchers.IO) {
+                // A failed update keeps the copy we have; the worker's retry tries again.
+                runCatching { YoutubeDL.getInstance().updateYoutubeDL(app, YoutubeDL.UpdateChannel.STABLE) }
+                    .onSuccess { stamp.writeText(it?.name.orEmpty()) }
+                    .onFailure { Log.w("Video", "yt-dlp update failed", it) }
+                    .isSuccess
+            }
+        }
+    }
+}
+
+/** Downloads the newest yt-dlp when none is running; otherwise (or on failure) WorkManager retries with backoff. */
+class YtDlpUpdateWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = if (Video.update(applicationContext)) Result.success() else Result.retry()
 }
 
 private val SITE_REGEX = Regex("""\[([a-z0-9]+)(?::[^\]]*)?]""")

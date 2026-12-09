@@ -39,6 +39,8 @@ enum class Fx(internal val minGapMs: Long, internal val event: Boolean) {
     Tick(40, false),
     /** Dense stepping, as frames pass under the finger. Silent where the device has no light enough tick. */
     Detent(70, false),
+    /** A pin joining or leaving the selection as a drag sweeps over it. Light, and at most one per ~2 frames. */
+    Sweep(30, false),
     ToggleOn(0, true),
     ToggleOff(0, true),
     /** A long press recognised: something has been picked up. */
@@ -69,6 +71,7 @@ private class Spec(val prims: List<Prim>, val legacy: Int, val modern: Int = leg
 private val Specs: Map<Fx, Spec> = mapOf(
     Fx.Tick to Spec(listOf(Prim(Composition.PRIMITIVE_TICK, 0.5f)), H.CLOCK_TICK, H.SEGMENT_TICK),
     Fx.Detent to Spec(listOf(Prim(Composition.PRIMITIVE_TICK, 0.5f)), -1, H.SEGMENT_FREQUENT_TICK),
+    Fx.Sweep to Spec(listOf(Prim(Composition.PRIMITIVE_TICK, 0.5f)), H.CLOCK_TICK, H.SEGMENT_TICK),
     Fx.ToggleOn to Spec(listOf(Prim(Composition.PRIMITIVE_CLICK, 0.7f)), H.CONTEXT_CLICK, H.TOGGLE_ON),
     Fx.ToggleOff to Spec(listOf(Prim(Composition.PRIMITIVE_CLICK, 0.5f)), H.CLOCK_TICK, H.TOGGLE_OFF),
     Fx.Grab to Spec(listOf(Prim(Composition.PRIMITIVE_CLICK, 0.8f)), H.LONG_PRESS, busyMs = 60),

@@ -25,7 +25,7 @@ No accounts, no tracking.
 
 ## Features
 
-- **Masonry feed and boards.** Swipe between Pins and Boards, pinch the grid to 2, 3 or 4 columns, and long-press to select in bulk.
+- **Masonry feed and boards.** Swipe between Pins and Boards, pinch the grid to 2, 3 or 4 columns, and long-press then drag to sweep-select pins in bulk (the grid auto-scrolls at the edges).
 - **Save from anywhere.** Pick from the gallery, paste a link, or share to Portland. On-device `yt-dlp` downloads images and videos (up to 1080p), including every photo and video in a multi-media X post or Pinterest pin.
 - **Search by anything.** Notes, board names, 12 colour buckets (try `blue`), or AI-written descriptions.
 - **Gallery viewer.** Filmstrip scrubbing, pinch-to-zoom, double-tap to seek videos, pull down to dismiss, pull up to share.

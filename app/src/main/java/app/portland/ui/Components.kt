@@ -20,11 +20,9 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +32,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -54,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,12 +70,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import com.kyant.backdrop.Backdrop
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.portland.R
@@ -165,6 +172,11 @@ class PinSelection {
         ids = if (id in ids) ids - id else ids + id
     }
 
+    /** Sets the whole selection at once, as a drag-select sweep does on every pin it crosses. */
+    fun replace(next: Set<String>) {
+        if (next != ids) ids = next
+    }
+
     fun clear() {
         ids = emptySet()
     }
@@ -239,10 +251,33 @@ fun PinGrid(
         haptics.play(Fx.Detent)
         Prefs.setGridColumns(context, it)
     }
+    // Long-press and drag to sweep a run of pins into (or out of) the selection; see [dragSelect].
+    val latestPins by rememberUpdatedState(pins)
+    val firstPin by rememberUpdatedState(1 + loading) // after the header row and the skeletons
+    val density = LocalDensity.current
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val latestRtl by rememberUpdatedState(rtl)
+    val latestHaptics by rememberUpdatedState(haptics)
+    // The selection bar (status bar + 56dp) covers the top while selecting; the navigation bar the bottom.
+    val topInset by rememberUpdatedState(WindowInsets.statusBars.getTop(density) + with(density) { SelectionBarHeight.roundToPx() })
+    val bottomInset by rememberUpdatedState(WindowInsets.navigationBars.getBottom(density))
     LazyVerticalStaggeredGrid(
         columns = StaggeredGridCells.Fixed(columns),
         state = state,
-        modifier = modifier.pinchColumns(columns = { columns }, onColumns = { setColumns(it) }),
+        modifier = modifier
+            .pinchColumns(columns = { columns }, onColumns = { setColumns(it) })
+            .then(
+                if (selection == null) Modifier else Modifier.dragSelect(
+                    state = state,
+                    selection = selection,
+                    pins = { latestPins },
+                    firstPin = { firstPin },
+                    topInset = { topInset },
+                    bottomInset = { bottomInset },
+                    rtl = { latestRtl },
+                    haptics = { latestHaptics },
+                ),
+            ),
         contentPadding = PaddingValues(start = GridGutter, end = GridGutter, bottom = bottomPadding),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalItemSpacing = 16.dp,
@@ -252,12 +287,12 @@ fun PinGrid(
             SkeletonCard(SkeletonRatios[it % SkeletonRatios.size], Modifier.animateItem())
         }
         itemsIndexed(pins, key = { _, pin -> pin.id }, contentType = { _, _ -> "pin" }) { i, pin ->
-            // Read per card, not around the grid: toggling one pin re-runs the cards, not the grid and its item list.
-            val picked = selection?.ids.orEmpty()
-            val selected = pin.id in picked
+            // Derived per card: a sweep that picks one pin recomposes that card alone, not every card on screen.
+            val selecting by remember(selection) { derivedStateOf { selection?.active == true } }
+            val selected by remember(selection, pin.id) { derivedStateOf { selection?.ids?.contains(pin.id) == true } }
             PinCard(
                 pin,
-                selecting = picked.isNotEmpty(),
+                selecting = selecting,
                 selected = selected,
                 onClick = {
                     if (selection?.active == true) {
@@ -267,6 +302,7 @@ fun PinGrid(
                         onOpen(i)
                     }
                 },
+                // Touch long-press (and drag) is the grid's [dragSelect]; this is the accessibility action.
                 onLongClick = selection?.let {
                     {
                         haptics.play(
@@ -285,7 +321,9 @@ fun PinGrid(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** The selection bar's own height, below the status bar. */
+private val SelectionBarHeight = 56.dp
+
 @Composable
 fun PinCard(
     pin: Pin,
@@ -308,6 +346,7 @@ fun PinCard(
         spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
         label = "selected",
     )
+    val longClick = onLongClick // not shadowed by the semantics action of the same name below
     // Very tall images are capped like a feed would; the viewer shows them whole.
     val ratio = (pin.w.toFloat() / pin.h.coerceAtLeast(1)).coerceIn(0.45f, 2f)
 
@@ -316,15 +355,21 @@ fun PinCard(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(ratio)
-                .combinedClickable(
+                .clickable(
                     interactionSource = press,
                     indication = null,
                     onClickLabel = if (selecting) (if (selected) "Deselect" else "Select") else "Open",
-                    onLongClickLabel = if (onLongClick != null) "Select" else null,
-                    // We play our own haptics: a long-press tick to start selecting, toggles after that.
-                    hapticFeedbackEnabled = false,
-                    onLongClick = onLongClick,
                     onClick = onClick,
+                )
+                // Only an accessibility action: a touch long-press belongs to the grid, which can follow it into a
+                // drag (see [dragSelect]), and plays its own haptics.
+                .then(
+                    if (longClick == null) Modifier else Modifier.semantics {
+                        onLongClick(label = "Select") {
+                            longClick()
+                            true
+                        }
+                    },
                 ),
         ) {
             Box(
@@ -450,7 +495,7 @@ fun BoxScope.SelectionBar(selection: PinSelection) {
     ) {
         Column {
             Row(
-                Modifier.fillMaxWidth().background(p.canvas).statusBarsPadding().height(56.dp).padding(horizontal = 12.dp),
+                Modifier.fillMaxWidth().background(p.canvas).statusBarsPadding().height(SelectionBarHeight).padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconBtn(R.drawable.ic_close, "Cancel selection") { selection.clear() }

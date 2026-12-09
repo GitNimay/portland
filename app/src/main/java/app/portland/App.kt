@@ -9,6 +9,7 @@ import app.portland.data.Reminders
 import app.portland.data.Store
 import app.portland.data.Sync
 import app.portland.data.Updater
+import app.portland.data.Video
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -42,6 +43,7 @@ class App : Application(), SingletonImageLoader.Factory {
             Captions.schedule(this@App) // finishes descriptions interrupted by a process death
             Reminders.ensureScheduled(this@App) // arms the randomized daytime reminder chain
             Updater.schedule(this@App) // downloads new builds in the background, ready before the app is opened
+            Video.scheduleUpdate(this@App) // keeps yt-dlp current on its own schedule, never inside a link's download
             indexColors() // colour-tags pins saved before colour search existed
         }
     }

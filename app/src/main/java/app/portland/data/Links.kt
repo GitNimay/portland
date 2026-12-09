@@ -1,30 +1,41 @@
 package app.portland.data
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.core.app.NotificationCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkQuery
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import app.portland.App
+import app.portland.MainActivity
+import app.portland.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.File
@@ -66,9 +77,44 @@ object Links {
     private fun request(data: Data) = OneTimeWorkRequestBuilder<LinkWorker>()
         .setInputData(data)
         .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+        // Starts at once, ahead of deferrable background work, even once the app is closed. Past the expedited quota
+        // it still runs, as ordinary work.
+        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        // Linear, not exponential: Android stopping a run counts as an attempt too, and exponential backoff let a
+        // link that was stopped a few times wait for hours (up to WorkManager's 5-hour cap) before trying again.
+        .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
         .addTag(TAG)
         .build()
+
+    /**
+     * The notification a download shows while it runs as a foreground service, one per link. Android holds it back
+     * for the first few seconds, so a link that saves quickly never shows one.
+     */
+    internal fun foregroundInfo(context: Context, notificationId: Int, url: String?): ForegroundInfo {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Saving links", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Shown while a link you shared or pasted is downloading"
+                    setShowBadge(false)
+                },
+            )
+        }
+        val open = PendingIntent.getActivity(
+            context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Saving to Portland")
+            .setContentText(url?.toHttpUrlOrNull()?.host?.removePrefix("www.") ?: "Downloading a link")
+            .setProgress(0, 0, true)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .build()
+        return ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    }
 
     /**
      * Every image and video of the X post or Pinterest pin at [url], read from the JSON those sites serve their own
@@ -101,7 +147,7 @@ object Links {
     private fun fetchJson(url: String, vararg headers: Pair<String, String>): String? {
         val builder = Request.Builder().url(url).header("User-Agent", UA)
         headers.forEach { (k, v) -> builder.header(k, v) }
-        R2.http.newCall(builder.build()).execute().use { r ->
+        http.newCall(builder.build()).execute().use { r ->
             if (!r.isSuccessful) return null
             if (r.body.contentLength() > MAX_JSON) return null
             val source = r.body.source()
@@ -155,8 +201,30 @@ object Links {
         }
     }
 
+    /**
+     * Saves the file at [url] when it is an image or video (the single item of a post), or returns null when it is
+     * not one or the server refuses it (4xx), so the caller can fall back to the page. Network errors propagate.
+     * Never starts yt-dlp: a media URL that fails here goes straight to the page's own download.
+     */
+    internal suspend fun directOrNull(url: String, dir: File): Downloaded? = withContext(Dispatchers.IO) {
+        dir.mkdirs()
+        try {
+            get(url).use { r -> mediaType(r)?.let { type -> save(r, type, dir).let { (f, m) -> Downloaded(f, m) } } }
+        } catch (e: NoMedia) {
+            null
+        }
+    }
+
+    /**
+     * The shared client (one connection pool for the whole app), but a connection that goes quiet for 30 seconds
+     * fails, to be retried and resumed, instead of holding the link for the 5 minutes the bucket's uploads need.
+     */
+    private val http: OkHttpClient by lazy {
+        R2.http.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
+    }
+
     private fun get(url: String): Response {
-        val r = R2.http.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute()
+        val r = http.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute()
         if (!r.isSuccessful) {
             r.close()
             // 4xx will not fix itself; anything else is worth another try later.
@@ -203,6 +271,7 @@ object Links {
 
     class NoMedia : Exception("no image or video at that link")
 
+    private const val CHANNEL_ID = "link_downloads"
     private const val MAX_PAGE = 2L * 1024 * 1024
     private const val MAX_JSON = 8L * 1024 * 1024
     private const val MAX_MEDIA_BYTES = 512L * 1024 * 1024
@@ -247,23 +316,36 @@ private fun unescape(s: String): String = s
     .replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
 class LinkWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun getForegroundInfo(): ForegroundInfo =
+        Links.foregroundInfo(applicationContext, id.hashCode(), inputData.getString("url"))
+
     override suspend fun doWork(): Result {
         val url = inputData.getString("url") ?: return Result.failure()
         val board = inputData.getString("board")
         val item = inputData.getBoolean("item", false)
         val store = (applicationContext as App).store
-        // A post with several photos or videos (X, Pinterest): each one becomes its own pin, downloaded in parallel.
-        if (!item) {
-            val media = Links.postMedia(url)
-            if (media.size > 1) {
-                Links.enqueueItems(applicationContext, id.toString(), media, board)
-                return Result.success()
-            }
-        }
         // One folder per link that outlives retries, so a half-downloaded video resumes instead of starting over.
         val dir = File(applicationContext.cacheDir, "links/$id")
+        // Android stopping the run (its time limit, the network dropping) is not a failure and is not counted below,
+        // but a link it keeps stopping must still end some time.
+        if (runAttemptCount >= MAX_RUNS) return fail(dir)
+        promote()
+        if (!item) store.launch { Video.warm(applicationContext) } // unpacks yt-dlp while the page loads, if it is needed
         return try {
-            val got = Links.download(applicationContext, url, dir)
+            var single: PostMedia? = null
+            // A post with several photos or videos (X, Pinterest): each one becomes its own pin, downloaded in parallel.
+            if (!item) {
+                val media = Links.postMedia(url)
+                if (media.size > 1) {
+                    Links.enqueueItems(applicationContext, id.toString(), media, board)
+                    return Result.success()
+                }
+                single = media.singleOrNull()
+            }
+            // A post with one photo or video: straight to its file, without loading the page or starting yt-dlp.
+            // Its own folder, so a failed try leaves nothing the page's download could mistake for its own.
+            val got = single?.let { Links.directOrNull(it.url, File(dir, "post")) }
+                ?: Links.download(applicationContext, url, dir)
             val created = inputData.getLong("created", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
             store.addFile(got.file, got.mime, board, got.cover, created)
             dir.deleteRecursively()
@@ -274,12 +356,36 @@ class LinkWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             Log.w("Links", "video refused: $url", e)
             fail(dir, e.message)
         } catch (e: IOException) {
-            Log.w("Links", "will retry $url (attempt $runAttemptCount)", e)
-            if (runAttemptCount < 4) Result.retry() else fail(dir)
+            val failures = countFailure(dir)
+            Log.w("Links", "will retry $url (failure $failures)", e)
+            if (failures < MAX_FAILURES) Result.retry() else fail(dir)
         } catch (e: Exception) {
             Log.w("Links", "giving up on $url", e)
             fail(dir)
         }
+    }
+
+    /**
+     * Runs the download as a foreground service when Android allows one to start (the app was just on screen, as
+     * when a link is shared or pasted): it is then neither stopped after 10 minutes nor held back while the app is
+     * closed. When Android does not allow it, the download goes on as ordinary background work.
+     */
+    private suspend fun promote() {
+        try {
+            setForeground(getForegroundInfo())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.i("Links", "downloading without a foreground service", e)
+        }
+    }
+
+    /** Counts a failed try in [dir], which outlives retries (unlike the run count, which Android's stops also raise). */
+    private fun countFailure(dir: File): Int {
+        val file = File(dir, ".failures")
+        val n = (runCatching { file.readText().trim().toInt() }.getOrNull() ?: 0) + 1
+        runCatching { dir.mkdirs(); file.writeText(n.toString()) }
+        return n
     }
 
     private fun fail(dir: File, reason: String? = null): Result {
@@ -292,5 +398,9 @@ class LinkWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         Handler(Looper.getMainLooper()).post { Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show() }
         return Result.failure()
     }
-}
 
+    private companion object {
+        const val MAX_FAILURES = 5
+        const val MAX_RUNS = 30
+    }
+}

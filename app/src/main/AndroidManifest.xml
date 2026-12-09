@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- A link downloads as a foreground service while it runs, so Android neither defers it nor stops it after 10 minutes. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Three signature haptics (delete, flick, a resurfaced pin) are composed vibrations; normal permission, no prompt. -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Self-updates from CI builds: one-time "Install unknown apps" consent, then silent. -->
@@ -39,6 +43,11 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <!-- WorkManager's own service, which runs link downloads in the foreground (LinkWorker.promote). -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
         <receiver android:name=".data.InstallStatusReceiver" android:exported="false" />
         <receiver android:name=".data.ReminderDismissReceiver" android:exported="false" />
         <receiver android:name=".data.UpdatedReceiver" android:exported="false">

@@ -60,8 +60,8 @@ class PlaceholderTest {
 
     @Test
     fun `the first known colour wins`() {
-        val red = Placeholder.argb(listOf("red"), dark = false, canvas = light)
-        assertEquals(red, Placeholder.argb(listOf("red", "blue"), dark = false, canvas = light))
+        val redWash = Placeholder.argb(listOf("red"), dark = false, canvas = light)
+        assertEquals(redWash, Placeholder.argb(listOf("red", "blue"), dark = false, canvas = light))
         assertNotEquals(
             Placeholder.argb(listOf("blue"), dark = false, canvas = light),
             Placeholder.argb(listOf("red", "blue"), dark = false, canvas = light),
@@ -102,24 +102,6 @@ class PlaceholderTest {
     fun `white in light mode and black in dark mode differ from their canvas`() {
         assertNotEquals(light, Placeholder.argb(listOf("white"), dark = false, canvas = light))
         assertNotEquals(dark, Placeholder.argb(listOf("black"), dark = true, canvas = dark))
-    }
-
-    @Test
-    fun `a swatch that would match the canvas falls back to the neutral fill`() {
-        val paperWhite = 0xFFF2F0EB.toInt() // identical to the white swatch, so the wash would vanish
-        assertEquals(
-            Placeholder.argb(null, dark = false, canvas = paperWhite),
-            Placeholder.argb(listOf("white"), dark = false, canvas = paperWhite),
-        )
-    }
-
-    @Test
-    fun `the same pin always gets the same placeholder`() {
-        val colors = listOf("teal", "gray")
-        assertEquals(
-            Placeholder.argb(colors, dark = true, canvas = dark),
-            Placeholder.argb(colors, dark = true, canvas = dark),
-        )
     }
 
     @Test

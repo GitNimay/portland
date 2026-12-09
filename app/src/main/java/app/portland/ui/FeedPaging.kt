@@ -5,8 +5,11 @@ package app.portland.ui
  * as the reader nears the end, so a large library opens as fast as a small one. Pure, so it is unit-tested.
  */
 internal object FeedPaging {
-    /** Rows of cards per page; a page is about two to three phone screens of thumbnails. */
-    const val ROWS_PER_PAGE = 8
+    /**
+     * Rows of cards per page: three to four phone screens of thumbnails, so the first page already covers a screen
+     * plus [PREFETCH_ROWS] at any column count and the feed opens without growing on its second frame.
+     */
+    const val ROWS_PER_PAGE = 12
     /** Start loading the next page this many rows before the last shown card scrolls into view. */
     const val PREFETCH_ROWS = 6
     /** Skeleton cards per column in the tail shown below the last card while more are on their way. */

@@ -5,66 +5,75 @@ import org.junit.Test
 
 class FeedPagingTest {
     @Test
-    fun `a page is eight rows of cards, however many columns`() {
-        assertEquals(8, FeedPaging.pageSize(1))
-        assertEquals(16, FeedPaging.pageSize(2))
-        assertEquals(24, FeedPaging.pageSize(3))
-        assertEquals(32, FeedPaging.pageSize(4))
+    fun `a page is twelve rows of cards, however many columns`() {
+        assertEquals(12, FeedPaging.pageSize(1))
+        assertEquals(24, FeedPaging.pageSize(2))
+        assertEquals(36, FeedPaging.pageSize(3))
+        assertEquals(48, FeedPaging.pageSize(4))
     }
 
     @Test
     fun `zero or negative columns count as one column`() {
-        assertEquals(8, FeedPaging.pageSize(0))
-        assertEquals(8, FeedPaging.pageSize(-3))
+        assertEquals(12, FeedPaging.pageSize(0))
+        assertEquals(12, FeedPaging.pageSize(-3))
         assertEquals(2, FeedPaging.tail(0, 100, 0))
+    }
+
+    @Test
+    fun `the first page covers a screen plus the prefetch rows at every column count`() {
+        // A phone shows at most about five rows of cards; the feed must not grow on its second frame.
+        for (columns in 2..4) {
+            val onScreen = 5 * columns
+            assertEquals(FeedPaging.pageSize(columns), FeedPaging.next(FeedPaging.pageSize(columns), 1000, onScreen - 1, columns))
+        }
     }
 
     @Test
     fun `the first page shows a whole page, or everything when the library is small`() {
         assertEquals(0, FeedPaging.initial(0, 2))
         assertEquals(10, FeedPaging.initial(10, 2))
-        assertEquals(16, FeedPaging.initial(16, 2))
-        assertEquals(16, FeedPaging.initial(100, 2))
-        assertEquals(32, FeedPaging.initial(100, 4))
+        assertEquals(24, FeedPaging.initial(24, 2))
+        assertEquals(24, FeedPaging.initial(100, 2))
+        assertEquals(48, FeedPaging.initial(100, 4))
         assertEquals(0, FeedPaging.initial(-5, 2))
     }
 
     @Test
     fun `scrolling well short of the end loads nothing`() {
-        assertEquals(16, FeedPaging.next(16, 100, 0, 2))
-        assertEquals(16, FeedPaging.next(16, 100, 3, 2)) // the prefetch line sits exactly on the window edge
+        assertEquals(24, FeedPaging.next(24, 100, 0, 2))
+        assertEquals(24, FeedPaging.next(24, 100, 11, 2)) // the prefetch line sits exactly on the window edge
     }
 
     @Test
     fun `nearing the end grows the window by exactly one page`() {
-        assertEquals(32, FeedPaging.next(16, 100, 4, 2)) // one row past the prefetch line
-        assertEquals(32, FeedPaging.next(16, 100, 10, 2))
+        assertEquals(48, FeedPaging.next(24, 100, 12, 2)) // one past the prefetch line
+        assertEquals(48, FeedPaging.next(24, 100, 20, 2))
     }
 
     @Test
     fun `a big jump grows the window by as many pages as it needs`() {
-        // Scroll restore or a fast fling lands far ahead: 80 + 1 + 12 = 93 needed, 16 + 5 * 16 = 96 shown.
-        assertEquals(96, FeedPaging.next(16, 100, 80, 2))
-        // 50 + 1 + 18 = 69 needed at three columns: 24 + 2 * 24 = 72.
-        assertEquals(72, FeedPaging.next(24, 100, 50, 3))
+        // Scroll restore or a fast fling lands far ahead: 80 + 1 + 12 = 93 needed, 24 + 3 * 24 = 96 shown.
+        assertEquals(96, FeedPaging.next(24, 100, 80, 2))
+        // 100 + 1 + 18 = 119 needed at three columns: 36 + 3 * 36 = 144.
+        assertEquals(144, FeedPaging.next(36, 200, 100, 3))
     }
 
     @Test
     fun `the window never grows past the total`() {
-        assertEquals(30, FeedPaging.next(16, 30, 25, 2))
-        assertEquals(30, FeedPaging.next(16, 30, 500, 2))
+        assertEquals(30, FeedPaging.next(24, 30, 25, 2))
+        assertEquals(30, FeedPaging.next(24, 30, 500, 2))
         assertEquals(30, FeedPaging.next(30, 30, 0, 2)) // already everything
     }
 
     @Test
     fun `the window never shrinks when the reader scrolls back up`() {
-        assertEquals(32, FeedPaging.next(32, 100, 0, 2))
-        assertEquals(32, FeedPaging.next(32, 100, -1, 2))
+        assertEquals(48, FeedPaging.next(48, 100, 0, 2))
+        assertEquals(48, FeedPaging.next(48, 100, -1, 2))
     }
 
     @Test
     fun `no card visible means no growth`() {
-        assertEquals(16, FeedPaging.next(16, 100, -1, 2))
+        assertEquals(24, FeedPaging.next(24, 100, -1, 2))
     }
 
     @Test
@@ -75,7 +84,7 @@ class FeedPagingTest {
 
     @Test
     fun `clamping never drops below one page while there are that many pins`() {
-        assertEquals(16, FeedPaging.clamp(4, 100, 2))
+        assertEquals(24, FeedPaging.clamp(4, 100, 2))
         assertEquals(10, FeedPaging.clamp(4, 10, 2))
     }
 

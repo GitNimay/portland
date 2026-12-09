@@ -35,7 +35,7 @@ internal object Placeholder {
 
     /** Below this per-channel difference from the canvas a wash is too faint to outline the card. */
     private const val MIN_DISTANCE = 8
-    private val OPAQUE = 0xFF000000.toInt()
+    private const val OPAQUE = 0xFF000000.toInt()
 
     /** Opaque ARGB for a pin whose dominant colours are [colors] (most dominant first; null or empty = unknown). */
     fun argb(colors: List<String>?, dark: Boolean, canvas: Int): Int {

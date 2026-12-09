@@ -157,6 +157,14 @@ fun EmptyState(title: String, body: String, modifier: Modifier = Modifier) {
 fun LazyStaggeredGridState.headerScroll(): Float =
     if (firstVisibleItemIndex == 0) firstVisibleItemScrollOffset.toFloat() else Float.POSITIVE_INFINITY
 
+/** The furthest item laid out on screen, or -1. A plain loop: it runs on every scroll frame, so it boxes nothing. */
+internal fun LazyStaggeredGridState.lastVisibleIndex(): Int {
+    val items = layoutInfo.visibleItemsInfo
+    var last = -1
+    for (i in items.indices) last = maxOf(last, items[i].index)
+    return last
+}
+
 fun formatDuration(ms: Long): String {
     val s = ms / 1000
     return "%d:%02d".format(s / 60, s % 60)
@@ -345,9 +353,11 @@ internal fun rememberFeedWindow(state: LazyStaggeredGridState, total: Int, colum
     // The furthest visible item is read per frame here, never in composition: scrolling recomposes nothing, and the
     // grid hears only the rare change of page.
     LaunchedEffect(state, total, columns, firstPin) {
-        snapshotFlow { state.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index } ?: -1 }
+        snapshotFlow { state.lastVisibleIndex() }.collect { last ->
             // Only ever grows: a search or a delete shrinks what is shown (clamped below), not how deep the reader got.
-            .collect { last -> window = maxOf(window, FeedPaging.next(FeedPaging.clamp(window, total, columns), total, last - firstPin, columns)) }
+            val next = FeedPaging.next(FeedPaging.clamp(window, total, columns), total, last - firstPin, columns)
+            window = maxOf(window, next)
+        }
     }
     return FeedPaging.clamp(window, total, columns)
 }

@@ -19,7 +19,7 @@ import coil3.request.ImageRequest
  */
 internal object ThumbPrefetch {
     /** Rows beyond the last visible card whose thumbnails are fetched ahead. */
-    const val AHEAD_ROWS = 6
+    const val AHEAD_ROWS = FeedPaging.PREFETCH_ROWS
 
     /**
      * Indices into the pins (exclusive end) to prefetch after [lastVisible] (-1 = none visible): the next
@@ -36,7 +36,7 @@ internal object ThumbPrefetch {
     }
 }
 
-/** Small on purpose: the prefetch only needs the bytes on disk, not a decoded picture. */
+/** Small on purpose: what matters is the bytes landing on disk; the tiny sampled decode is thrown away. */
 private const val PREFETCH_PX = 64
 
 /**
@@ -53,9 +53,10 @@ internal fun PrefetchThumbs(pins: List<Pin>, state: LazyStaggeredGridState, firs
     // Never request the same pin twice; a pin that scrolled away and back is already on disk.
     val requested = remember { HashSet<String>() }
     LaunchedEffect(state, pins, firstPin, columns) {
-        snapshotFlow { state.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index } ?: -1 }
+        snapshotFlow { state.lastVisibleIndex() }
             .collect { last ->
-                // No bucket connected: every thumbnail is on the phone, and there is nothing to download.
+                // No bucket connected: every thumbnail is on the phone, and there is nothing to download. Checked per
+                // emission, not once, as a bucket can be connected while the feed is open.
                 if (!R2.enabled) return@collect
                 for (i in ThumbPrefetch.range(last - firstPin, pins.size, columns)) {
                     val pin = pins[i]

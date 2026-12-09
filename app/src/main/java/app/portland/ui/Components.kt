@@ -1,5 +1,6 @@
 package app.portland.ui
 
+import android.animation.ValueAnimator
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
@@ -42,11 +43,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
-import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
+import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
@@ -61,6 +63,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,12 +72,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import com.kyant.backdrop.Backdrop
@@ -92,6 +98,7 @@ import app.portland.store
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
+import coil3.request.crossfade
 
 val CardShape = Corners.card
 val GridGutter = 16.dp
@@ -156,6 +163,14 @@ fun EmptyState(title: String, body: String, modifier: Modifier = Modifier) {
 fun LazyStaggeredGridState.headerScroll(): Float =
     if (firstVisibleItemIndex == 0) firstVisibleItemScrollOffset.toFloat() else Float.POSITIVE_INFINITY
 
+/** The furthest item laid out on screen, or -1. A plain loop: it runs on every scroll frame, so it boxes nothing. */
+internal fun LazyStaggeredGridState.lastVisibleIndex(): Int {
+    val items = layoutInfo.visibleItemsInfo
+    var last = -1
+    for (i in items.indices) last = maxOf(last, items[i].index)
+    return last
+}
+
 fun formatDuration(ms: Long): String {
     val s = ms / 1000
     return "%d:%02d".format(s / 60, s % 60)
@@ -203,12 +218,23 @@ fun rememberOpenPin(pins: List<Pin>): (Int) -> Unit {
  */
 private fun thumbCacheKey(id: String) = "pin-thumb:$id"
 
-/** The grid card's thumbnail request: [model] under the shared [thumbCacheKey]. */
+/**
+ * The grid card's thumbnail request: [model] under the shared [thumbCacheKey]. A thumbnail that has to be read or
+ * downloaded fades up from its colour wash; one already in memory (scrolling back) shows at once, as Coil skips the
+ * fade for memory hits. With animations removed in system settings it simply appears.
+ */
 @Composable
 internal fun rememberCardThumb(id: String, model: Any): ImageRequest {
     val context = LocalContext.current
-    return remember(id) { ImageRequest.Builder(context).data(model).memoryCacheKey(thumbCacheKey(id)).build() }
+    return remember(id) {
+        ImageRequest.Builder(context).data(model).memoryCacheKey(thumbCacheKey(id))
+            .crossfade(if (ValueAnimator.areAnimatorsEnabled()) CARD_FADE_MS else 0)
+            .build()
+    }
 }
+
+/** A touch softer than the app-wide 160 ms, so a screenful of pictures arriving together reads as calm. */
+private const val CARD_FADE_MS = 220
 
 /** The viewer's thumbnail request: starts from whatever the grid card already decoded, then loads at stage size. */
 @Composable
@@ -224,12 +250,22 @@ internal fun rememberViewerThumb(id: String, model: Any): ImageRequest {
 
 // Placeholder shapes for pins still being copied in; a mix so they read as a masonry, not a table.
 private val SkeletonRatios = floatArrayOf(0.8f, 1.25f, 1f, 0.7f)
+// While scrolling, cards a screen ahead are composed in spare time between frames, so their thumbnails are decoded (or downloading)
+// before they scroll in; half a screen behind stays composed, so a flick back up shows pictures, not placeholders.
+private const val CACHE_AHEAD = 1f
+private const val CACHE_BEHIND = 0.5f
+
+// The tail below the last card: a different rhythm, so its columns end ragged like a real feed's.
+private val TailRatios = floatArrayOf(0.75f, 1.1f, 0.9f, 1.3f, 0.8f, 1f)
 
 /**
  * Masonry of pins. [header] scrolls with the content as a full-width row.
  * [onOpen] receives the index into [pins]. With a [selection], long-press picks pins for bulk actions.
  * [loading] adds that many skeleton cards on top for pins that are still on their way in.
  * Pinching the grid changes its column count, the same for every pin grid and kept across launches.
+ *
+ * Like Pinterest, the grid holds a window of [pins] that grows a page at a time well before the reader reaches its
+ * end ([FeedPaging]), with skeleton cards below the last one; a large library opens and scrolls like a small one.
  */
 @Composable
 fun PinGrid(
@@ -251,9 +287,14 @@ fun PinGrid(
         haptics.play(Fx.Detent)
         Prefs.setGridColumns(context, it)
     }
-    // Long-press and drag to sweep a run of pins into (or out of) the selection; see [dragSelect].
+    val firstPin = 1 + loading // the grid index of pins[0]: after the header and the import skeletons
+    val shown = rememberFeedWindow(state, pins.size, columns, firstPin)
+    val tail = FeedPaging.tail(shown, pins.size, columns)
+    PrefetchThumbs(pins, state, firstPin, columns)
+    // Long-press and drag to sweep a run of pins into (or out of) the selection; see [dragSelect]. It never picks a
+    // tail skeleton: it matches a grid item to a pin by key.
     val latestPins by rememberUpdatedState(pins)
-    val firstPin by rememberUpdatedState(1 + loading) // after the header row and the skeletons
+    val latestFirstPin by rememberUpdatedState(firstPin)
     val density = LocalDensity.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val latestRtl by rememberUpdatedState(rtl)
@@ -264,6 +305,11 @@ fun PinGrid(
     LazyVerticalStaggeredGrid(
         columns = StaggeredGridCells.Fixed(columns),
         state = state,
+        cacheWindow = remember {
+            // Filled while scrolling only: idle filling would also precompose an unplaced copy of the card the viewer
+            // returns to, which its shared-element transition could find.
+            LazyLayoutCacheWindow(aheadFraction = CACHE_AHEAD, behindFraction = CACHE_BEHIND, isNonScrollCachingEnabled = false)
+        },
         modifier = modifier
             .pinchColumns(columns = { columns }, onColumns = { setColumns(it) })
             .then(
@@ -271,7 +317,7 @@ fun PinGrid(
                     state = state,
                     selection = selection,
                     pins = { latestPins },
-                    firstPin = { firstPin },
+                    firstPin = { latestFirstPin },
                     topInset = { topInset },
                     bottomInset = { bottomInset },
                     rtl = { latestRtl },
@@ -286,7 +332,8 @@ fun PinGrid(
         items(loading, key = { "skeleton:$it" }, contentType = { "skeleton" }) {
             SkeletonCard(SkeletonRatios[it % SkeletonRatios.size], Modifier.animateItem())
         }
-        itemsIndexed(pins, key = { _, pin -> pin.id }, contentType = { _, _ -> "pin" }) { i, pin ->
+        items(shown, key = { pins[it].id }, contentType = { "pin" }) { i ->
+            val pin = pins[i]
             // Derived per card: a sweep that picks one pin recomposes that card alone, not every card on screen.
             val selecting by remember(selection) { derivedStateOf { selection?.active == true } }
             val selected by remember(selection, pin.id) { derivedStateOf { selection?.ids?.contains(pin.id) == true } }
@@ -318,7 +365,37 @@ fun PinGrid(
                 modifier = Modifier.animateItem(),
             )
         }
+        items(tail, key = { "tail:$it" }, contentType = { "skeleton" }) {
+            SkeletonCard(
+                TailRatios[it % TailRatios.size],
+                Modifier
+                    // When a page lands the tail drops below it at once while the new cards fade in where it was:
+                    // a cross-fade, not a slide.
+                    .animateItem(placementSpec = null)
+                    .then(if (it == 0) Modifier.semantics { contentDescription = "Loading more pins" } else Modifier),
+            )
+        }
     }
+}
+
+/**
+ * How many of [total] pins the grid shows ([FeedPaging]); grows as the furthest visible item nears the end.
+ * [firstPin] is the grid index of the first pin. Saved with the scroll position, so coming back from the viewer finds
+ * the same feed under the restored offset.
+ */
+@Composable
+internal fun rememberFeedWindow(state: LazyStaggeredGridState, total: Int, columns: Int, firstPin: Int): Int {
+    var window by rememberSaveable { mutableIntStateOf(0) }
+    // The furthest visible item is read per frame here, never in composition: scrolling recomposes nothing, and the
+    // grid hears only the rare change of page.
+    LaunchedEffect(state, total, columns, firstPin) {
+        snapshotFlow { state.lastVisibleIndex() }.collect { last ->
+            // Only ever grows: a search or a delete shrinks what is shown (clamped below), not how deep the reader got.
+            val next = FeedPaging.next(FeedPaging.clamp(window, total, columns), total, last - firstPin, columns)
+            window = maxOf(window, next)
+        }
+    }
+    return FeedPaging.clamp(window, total, columns)
 }
 
 /** The selection bar's own height, below the status bar. */
@@ -337,6 +414,9 @@ fun PinCard(
     val store = LocalContext.current.store
     val request = rememberCardThumb(pin.id, remember(pin.id) { store.thumb(pin) })
     var loaded by remember(pin.id) { mutableStateOf(false) }
+    // Before the thumbnail lands the card is a quiet wash of the image's own dominant colour, so the feed already
+    // reads as the pictures to come and each one fades into its own hue.
+    val tint = remember(pin.colors, p) { Color(Placeholder.argb(pin.colors, p.dark, p.canvas.toArgb())) }
     val press = remember { MutableInteractionSource() }
     val pressed by press.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.96f else 1f, Motion.press(), label = "press")
@@ -378,7 +458,7 @@ fun PinCard(
                     .graphicsLayer { scaleX = inset; scaleY = inset }
                     .sharedPin(pin.id)
                     .clip(CardShape)
-                    .background(p.fill)
+                    .background(tint)
                     .then(if (loaded) Modifier else Modifier.shimmer(p.shimmer)),
             ) {
                 AsyncImage(

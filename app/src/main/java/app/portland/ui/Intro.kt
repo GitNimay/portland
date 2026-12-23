@@ -229,7 +229,7 @@ private fun Intro(clock: () -> Float, onSkip: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             Image(
-                painterResource(R.mipmap.ic_launcher_foreground),
+                painterResource(R.drawable.splash_mark),
                 null,
                 Modifier.requiredSize(SplashCanvas),
                 colorFilter = if (p.dark) ColorFilter.tint(colorResource(R.color.logo_mark_night)) else null,

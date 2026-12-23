@@ -1,4 +1,4 @@
-<!-- Monochrome Portland badge for status bar & notifications (circle with geometric P cutout). -->
+<!-- Monochrome Portland badge for status bar & notifications: the logo's five petals, simplified to a solid shape. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
@@ -6,6 +6,5 @@
     android:viewportHeight="24">
     <path
         android:fillColor="#FFFFFFFF"
-        android:fillType="evenOdd"
-        android:pathData="M12,2A10,10,0,1,0,22,12,10,10,0,0,0,12,2ZM8.7,17.2V6.8h4.1c2.25,0,3.7,1.35,3.7,3.45s-1.45,3.45-3.7,3.45H11.1v3.5ZM11.1,8.85v2.8h1.55c1.0,0,1.6-0.5,1.6-1.4s-0.6-1.4-1.6-1.4Z" />
+        android:pathData="M11.54,12.75A4.58,3.05,110,1,1,8.41,21.36A4.58,3.05,110,1,1,11.54,12.75ZM11.16,12.07A4.56,3.05,190.5,1,1,2.18,10.41A4.56,3.05,190.5,1,1,11.16,12.07ZM11.65,11.59A4.12,2.39,260.5,1,1,10.29,3.47A4.12,2.39,260.5,1,1,11.65,11.59ZM12.23,11.83A5.05,3.05,324,1,1,20.4,5.9A5.05,3.05,324,1,1,12.23,11.83ZM12.24,12.52A5.07,3.05,34,1,1,20.66,18.19A5.07,3.05,34,1,1,12.24,12.52ZM10.35,12.18A1.4,1.4,0,1,1,13.15,12.18A1.4,1.4,0,1,1,10.35,12.18Z" />
 </vector>

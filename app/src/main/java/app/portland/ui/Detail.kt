@@ -610,7 +610,7 @@ private fun MediaBox(pin: Pin, active: Boolean, swipe: MediaSwipe, player: ExoPl
     val desc = pin.note.ifBlank { null }
     var zoom by remember(pin.id) { mutableStateOf<ZoomStart?>(null) }
     var mediaSize by remember(pin.id) { mutableStateOf(IntSize.Zero) }
-    var loaded by remember(pin.id) { mutableStateOf(false) }
+    val loaded = remember(pin.id) { mutableStateOf(false) }
     val ratio = if (pin.w > 0 && pin.h > 0) (pin.w.toFloat() / pin.h).coerceIn(0.05f, 20f) else 1f
     // Only the settled page takes part in the shared-element transition: neighbour pages composed inside the pager
     // would register elements under grid keys and place/attach mid-swipe, a known crash source.
@@ -659,14 +659,14 @@ private fun MediaBox(pin: Pin, active: Boolean, swipe: MediaSwipe, player: ExoPl
             }
             .clip(Corners.media)
             .background(p.fill)
-            .then(if (loaded) Modifier else Modifier.shimmer(p.shimmer)),
+            .shimmer(p.shimmer) { loaded.value },
     ) {
         // The thumbnail shows instantly and stays under the video until frames arrive.
         AsyncImage(
             model = thumbRequest,
             contentDescription = null,
             contentScale = ContentScale.Fit,
-            onState = { if (it is AsyncImagePainter.State.Success || it is AsyncImagePainter.State.Error) loaded = true },
+            onState = { if (it is AsyncImagePainter.State.Success || it is AsyncImagePainter.State.Error) loaded.value = true },
             modifier = Modifier.matchParentSize(),
         )
         if (pin.video) {

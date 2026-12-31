@@ -44,19 +44,22 @@ private const val REST_MS = 500L
  * node's draw, the gradient shader is cached (constant size, moved by translation), and every
  * placeholder reads the same frame clock in root coordinates, so a grid of them shows one light
  * passing over the screen instead of many out-of-step shimmers. The frame loop dies with the node
- * (scrolled away, image loaded) and never starts when system animations are turned off.
+ * (scrolled away) or once [done] says the real thing is there, and never starts when system animations are turned off.
+ * [done] is read outside composition, so an image landing does not recompose the card around it.
  */
-fun Modifier.shimmer(highlight: Color): Modifier = this then ShimmerElement(highlight)
+fun Modifier.shimmer(highlight: Color, done: () -> Boolean = NotDone): Modifier = this then ShimmerElement(highlight, done)
 
-private data class ShimmerElement(val highlight: Color) : ModifierNodeElement<ShimmerNode>() {
-    override fun create() = ShimmerNode(highlight)
-    override fun update(node: ShimmerNode) = node.setHighlight(highlight)
+private val NotDone = { false }
+
+private data class ShimmerElement(val highlight: Color, val done: () -> Boolean) : ModifierNodeElement<ShimmerNode>() {
+    override fun create() = ShimmerNode(highlight, done)
+    override fun update(node: ShimmerNode) = node.update(highlight, done)
     override fun InspectorInfo.inspectableProperties() {
         name = "shimmer"
     }
 }
 
-private class ShimmerNode(private var highlight: Color) : Modifier.Node(), DrawModifierNode {
+private class ShimmerNode(private var highlight: Color, private var done: () -> Boolean) : Modifier.Node(), DrawModifierNode {
     private var frameMs = 0L
     private var loop: Job? = null
     private var brush: Brush? = null
@@ -64,21 +67,28 @@ private class ShimmerNode(private var highlight: Color) : Modifier.Node(), DrawM
 
     override val shouldAutoInvalidate get() = false
 
-    fun setHighlight(c: Color) {
+    fun update(c: Color, isDone: () -> Boolean) {
+        if (isDone !== done) {
+            done = isDone
+            sweep() // perhaps another image, not there yet
+        }
         if (c == highlight) return
         highlight = c
         brush = null
         invalidateDraw()
     }
 
-    override fun onAttach() {
+    override fun onAttach() = sweep()
+
+    private fun sweep() {
+        loop?.cancel()
         loop = coroutineScope.launch {
             // "Remove animations" (animator scale 0): a still placeholder, no frame callbacks at all.
             if (coroutineContext[MotionDurationScale]?.scaleFactor == 0f) return@launch
             // Memory-cached thumbnails load within 1–2 frames; wait briefly before starting the VSYNC loop.
             delay(80L)
             var wasSweeping = false
-            while (isActive) {
+            while (isActive && !done()) {
                 withFrameMillis { frameMs = it }
                 val cycle = frameMs % (SWEEP_MS + REST_MS)
                 if (cycle <= SWEEP_MS) {
@@ -92,6 +102,7 @@ private class ShimmerNode(private var highlight: Color) : Modifier.Node(), DrawM
                     delay((SWEEP_MS + REST_MS - cycle).coerceAtLeast(16L))
                 }
             }
+            frameMs = 0L // leaves no still band behind, should the image be asked for again
         }
     }
 
@@ -101,7 +112,7 @@ private class ShimmerNode(private var highlight: Color) : Modifier.Node(), DrawM
     }
 
     override fun ContentDrawScope.draw() {
-        if (frameMs != 0L) {
+        if (frameMs != 0L && !done()) {
             val t = (frameMs % (SWEEP_MS + REST_MS)).toFloat() / SWEEP_MS
             if (t <= 1f) {
                 val coords = requireLayoutCoordinates()

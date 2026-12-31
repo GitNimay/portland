@@ -38,9 +38,11 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.util.lerp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
@@ -55,6 +57,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,11 +85,11 @@ import app.portland.R
 import app.portland.data.Cloud
 import app.portland.data.CloudPolicy
 import app.portland.data.Library
+import app.portland.data.LibrarySearch
 import app.portland.data.Release
 import app.portland.data.ReminderPolicy
 import app.portland.data.Reminders
 import app.portland.data.Updater
-import app.portland.data.search
 import app.portland.store
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -134,7 +137,10 @@ fun HomeScreen() {
     val scope = rememberCoroutineScope()
     val haptics = LocalHaptics.current
 
-    val pins = remember(lib.pins, lib.boards, query) { lib.search(query.orEmpty()) }
+    // The library is made ready for searching off the main thread, while the field is still fading in.
+    val search = remember(lib.pins, lib.boards, searching) { if (searching) LibrarySearch(lib) else null }
+    LaunchedEffect(search) { if (search != null) withContext(Dispatchers.Default) { search.warm() } }
+    val pins = remember(lib.pins, search, query) { search?.search(query.orEmpty()) ?: lib.pins }
     val openPin = rememberOpenPin(pins)
 
     // Pins and Boards side by side: swipe between them, or tap the segmented control. Search shows pins only.
@@ -174,17 +180,23 @@ fun HomeScreen() {
     // Past the large title the Pins/Boards control keeps rising until it docks in the top bar beside search,
     // so the collapsed header is a single row and the feed gets the rest of the screen.
     val dock = if (query == null) with(density) { TabDock.roundToPx() } else 0
-    val collapse = largeHeight + dock
     val edgeSpan = with(density) { 24.dp.toPx() }
 
-    // Mid-swipe the header sits between the two sections' scroll positions, in proportion to the swipe.
-    val headerScroll = {
-        val cap = collapse.toFloat()
-        lerp(pinsState.headerScroll().coerceAtMost(cap), boardsState.headerScroll().coerceAtMost(cap), pagePos())
+    // How far the header has collapsed and its scroll edge has come in. Derived, so once both are all the way a scroll
+    // no longer touches the header at all: before, every frame of it laid the whole header out again to the same place.
+    // Mid-swipe it sits between the two sections' scroll positions, in proportion to the swipe.
+    val scrolled = remember(dock) {
+        derivedStateOf {
+            val cap = (largeHeight + dock).toFloat()
+            lerp(pinsState.headerScroll().coerceAtMost(cap), boardsState.headerScroll().coerceAtMost(cap), pagePos())
+        }
     }
-    val edge = {
-        lerp((pinsState.headerScroll() / edgeSpan).coerceIn(0f, 1f), (boardsState.headerScroll() / edgeSpan).coerceIn(0f, 1f), pagePos())
+    val edged = remember(edgeSpan) {
+        derivedStateOf {
+            lerp((pinsState.headerScroll() / edgeSpan).coerceIn(0f, 1f), (boardsState.headerScroll() / edgeSpan).coerceIn(0f, 1f), pagePos())
+        }
     }
+    val edge = { edged.value }
 
     // Synchronous scroll-linked shift (0-frame lag at 60/90/120 Hz), plus a smooth glide only when toggling search.
     val searchGlide = remember { Animatable(0f) }
@@ -195,14 +207,14 @@ fun HomeScreen() {
             searchInit = true
             return@LaunchedEffect
         }
-        val delta = lastShift[0] - headerScroll()
+        val delta = lastShift[0] - scrolled.value
         if (delta != 0f) {
             searchGlide.snapTo(delta)
             searchGlide.animateTo(0f, Motion.smooth())
         }
     }
     val shift = {
-        val v = (headerScroll() + searchGlide.value).coerceIn(0f, collapse.toFloat())
+        val v = (scrolled.value + searchGlide.value).coerceIn(0f, (largeHeight + dock).toFloat())
         lastShift[0] = v
         v
     }
@@ -212,13 +224,20 @@ fun HomeScreen() {
     val edgeBottom = with(density) { 12.dp.roundToPx() }
     val bottomFade = remember(p.canvas) { Brush.verticalGradient(0f to p.canvas.copy(alpha = 0f), 1f to p.canvas.copy(alpha = 0.85f)) }
 
+    // The very first frame builds the section on screen only; the other follows in the next one, before the intro (which
+    // waits for steady frames) starts. Saved, so coming back from the viewer has both from the start, as its flight needs.
+    var bothSections by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!bothSections) withFrameNanos { bothSections = true }
+    }
+
     Box(Modifier.fillMaxSize().background(p.canvas)) {
         // One backdrop over the pager, not one per grid: mid-swipe the glass sees both sections.
         HorizontalPager(
             state = pager,
             modifier = Modifier.fillMaxSize().layerBackdrop(backdrop),
             // Both grids stay composed and measured, so the other section is ready the moment a swipe starts.
-            beyondViewportPageCount = 1,
+            beyondViewportPageCount = if (bothSections) 1 else 0,
             userScrollEnabled = !searching && !selection.active,
             key = { it },
         ) { page ->
@@ -268,7 +287,9 @@ fun HomeScreen() {
         )
         Header(
             // A string, not the library: a caption or note landing on one pin leaves it unchanged, so the header skips.
-            status = if (query.isNullOrBlank()) status(lib, importing, cloud.connected, cloud.keepLocal) else "",
+            status = remember(lib, importing, cloud, query.isNullOrBlank()) {
+                if (query.isNullOrBlank()) status(lib, importing, cloud.connected, cloud.keepLocal) else ""
+            },
             matches = if (query.isNullOrBlank()) null else pins.size,
             update = update,
             onUpdate = { activity?.let { a -> store.launch { Updater.install(a) } } },

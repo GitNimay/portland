@@ -58,7 +58,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /*
- * The launch intro, after the user's wireframe, on one clock (ms) so no beat can drift:
+ * The launch intro, after the user's wireframe, on one clock so no beat can drift. The clock runs [SPEED] times as fast
+ * as real time, so what is laid out below as 2.1 s takes 1.3 s:
  *   0–700     the splash logo settles while 8 of your newest pins burst out of it into an orbit ring
  *   0–1300    the ring spins, faster as it tightens (angular momentum), the far side smaller and dimmer
  *   700–1350  the ring spirals in to a loose, tilted stack over the logo
@@ -79,6 +80,7 @@ private const val PULSE = 380f
 private const val HANDOFF_AT = 1680f
 private const val HANDOFF = 440f
 private const val TOTAL = HANDOFF_AT + HANDOFF
+private const val SPEED = 1.6f
 
 // With an icon background (themes.xml forces white) the platform splash draws the adaptive icon as a 160dp
 // disc cut from a 240dp canvas, centred in the window. The intro's first frame draws exactly that, so the
@@ -140,7 +142,7 @@ fun IntroHost(play: Boolean, content: @Composable () -> Unit) {
             steady = if (now - last < 34_000_000L) steady + 1 else 0
             last = now
         }
-        launch { clock.animateTo(TOTAL, tween((TOTAL - clock.value).toInt(), easing = LinearEasing)) }
+        launch { clock.animateTo(TOTAL, tween(((TOTAL - clock.value) / SPEED).toInt(), easing = LinearEasing)) }
         launch {
             snapshotFlow { clock.value >= PULSE_AT }.first { it }
             if (clock.value < HANDOFF_AT) haptics.play(Fx.Tick)
@@ -167,7 +169,7 @@ fun IntroHost(play: Boolean, content: @Composable () -> Unit) {
             onSkip = {
                 if (clock.value < HANDOFF_AT) scope.launch {
                     clock.snapTo(HANDOFF_AT)
-                    clock.animateTo(TOTAL, tween(HANDOFF.toInt(), easing = LinearEasing))
+                    clock.animateTo(TOTAL, tween((HANDOFF / SPEED).toInt(), easing = LinearEasing))
                 }
             },
         )

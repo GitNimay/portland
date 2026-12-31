@@ -95,6 +95,15 @@ class CaptionWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val store = (applicationContext as App).store
         val todo = store.library.value.pins.filter { it.caption == null }
         val retry = AtomicBoolean(false)
+        try {
+            describeAll(store, todo, retry)
+        } finally {
+            store.flush() // descriptions are saved lazily
+        }
+        return if (retry.get() && runAttemptCount < 5) Result.retry() else Result.success()
+    }
+
+    private suspend fun describeAll(store: Store, todo: List<Pin>, retry: AtomicBoolean) {
         val gate = Semaphore(4)
         coroutineScope {
             for (pin in todo) launch {
@@ -116,6 +125,5 @@ class CaptionWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 }
             }
         }
-        return if (retry.get() && runAttemptCount < 5) Result.retry() else Result.success()
     }
 }

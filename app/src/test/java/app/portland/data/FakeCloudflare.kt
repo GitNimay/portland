@@ -102,7 +102,7 @@ class FakeCloudflare : Dispatcher() {
             payloadHash = request.headers["x-amz-content-sha256"]!!,
             amzDate = request.headers["x-amz-date"]!!,
             accessKey = keyId!!,
-            secretKey = secret,
+            signingKey = signingKey(secret, request.headers["x-amz-date"]!!.take(8), "auto", "s3"),
             region = "auto",
             service = "s3",
         )

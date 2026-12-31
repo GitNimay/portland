@@ -21,7 +21,7 @@ class SigV4Test {
             payloadHash = emptyHash,
             amzDate = "20130524T000000Z",
             accessKey = "AKIAIOSFODNN7EXAMPLE",
-            secretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            signingKey = signingKey("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20130524", "us-east-1", "s3"),
             region = "us-east-1",
             service = "s3",
         )

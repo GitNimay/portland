@@ -1,7 +1,6 @@
 package app.portland.data
 
 import android.webkit.MimeTypeMap
-import org.json.JSONArray
 import org.json.JSONObject
 
 /** w/h are the display aspect (post-rotation), not necessarily the original pixel size. */
@@ -41,29 +40,17 @@ data class Library(
     val purge: List<String> = emptyList(),
 ) {
     /** [forRemote]: the shared index in R2, which holds only synced pins and no local bookkeeping. */
-    fun toJson(forRemote: Boolean = false): String = JSONObject()
-        .put("v", 1)
-        .put("pins", JSONArray().apply {
-            pins.filter { !forRemote || it.synced }.forEach { p ->
-                put(JSONObject()
-                    .put("id", p.id).put("video", p.video).put("ext", p.ext)
-                    .put("w", p.w).put("h", p.h).put("dur", p.durationMs)
-                    .put("note", p.note).put("board", p.boardId ?: JSONObject.NULL)
-                    .put("created", p.createdAt).put("updated", p.updatedAt)
-                    .put("synced", p.synced)
-                    .put("caption", p.caption ?: JSONObject.NULL)
-                    .put("colors", p.colors?.let(::JSONArray) ?: JSONObject.NULL))
-            }
-        })
-        .put("boards", JSONArray().apply {
-            boards.forEach { put(JSONObject().put("id", it.id).put("name", it.name).put("created", it.createdAt).put("updated", it.updatedAt)) }
-        })
-        .put("deleted", JSONObject(deleted as Map<*, *>))
-        .apply { if (!forRemote) put("purge", JSONArray(purge)) }
-        .toString()
+    fun toJson(forRemote: Boolean = false): String = writeLibrary(this, forRemote)
 
     companion object {
-        fun fromJson(s: String): Library {
+        fun fromJson(s: String): Library = try {
+            readLibrary(s)
+        } catch (_: UnexpectedJson) {
+            fromJsonTree(s)
+        }
+
+        /** The lenient reader, for a file the app did not write quite this way itself. Throws when it is not a library. */
+        internal fun fromJsonTree(s: String): Library {
             val o = JSONObject(s)
             val pins = o.getJSONArray("pins").let { a ->
                 (0 until a.length()).map { i ->
@@ -120,23 +107,8 @@ data class Library(
     }
 }
 
-/**
- * Pins matching [q], newest first: a note, AI description or board name containing it, or, when every word is
- * a colour ("blue", "red pink"), pins showing all those colours, most dominant first.
- */
-fun Library.search(q: String): List<Pin> {
-    val text = q.trim()
-    if (text.isEmpty()) return pins
-    val colors = Colors.query(text)
-    val boardHits = boards.filter { it.name.contains(text, ignoreCase = true) }.mapTo(HashSet()) { it.id }
-    val hits = pins.filter { p ->
-        (colors != null && p.colors.orEmpty().containsAll(colors)) ||
-            p.note.contains(text, ignoreCase = true) || p.caption.orEmpty().contains(text, ignoreCase = true) || p.boardId in boardHits
-    }
-    if (colors == null) return hits
-    // Stable sort: pins where the colours dominate first, ties stay newest first; text-only hits go last.
-    return hits.sortedBy { p -> colors.sumOf { c -> p.colors.orEmpty().indexOf(c).let { if (it < 0) 99 else it } } }
-}
+/** One-off search, as [LibrarySearch] does it. */
+fun Library.search(q: String): List<Pin> = LibrarySearch(this).search(q)
 
 /** The board every pin in [ids] sits in: (true, id-or-null) if they agree, (false, null) if mixed or empty. */
 fun Library.sharedBoard(ids: Set<String>): Pair<Boolean, String?> {

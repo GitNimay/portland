@@ -128,8 +128,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-android-gradle
 
-      # The parallel lint job already runs the full lintDebug.
+      # The parallel lint job already runs the full lintDebug. A version code makes it the APK that main publishes
+      # (without ffmpeg's libraries, which ship as a file of their own).
       - name: Assemble Release APK
+        env:
+          VERSION_CODE: 100
         run: ./gradlew :app:assembleRelease -x lintVitalRelease --stacktrace
 
       # The same manifest script and checks the publish job runs, on this PR's APK, so a broken update path fails here.
@@ -235,13 +238,14 @@ jobs:
         env:
           RELEASE_PASSWORD: ${{ secrets.RELEASE_PASSWORD }}
           RELEASE_ALIAS: ${{ secrets.RELEASE_ALIAS }}
-        run: ./gradlew :app:assembleRelease -x lintVitalRelease --stacktrace
+        run: ./gradlew :app:assembleRelease :app:ffmpegPack -x lintVitalRelease --stacktrace
 
       - name: Stage release artifacts
         run: |
           test -s app/build/outputs/apk/release/app-release.apk
           mkdir -p "$RUNNER_TEMP/dist"
           cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/dist/"
+          cp app/build/outputs/ffmpeg/ffmpeg-arm64-v8a.zip "$RUNNER_TEMP/dist/"
           if [ -f app/build/outputs/mapping/release/mapping.txt ]; then
             cp app/build/outputs/mapping/release/mapping.txt "$RUNNER_TEMP/dist/"
           fi
@@ -326,7 +330,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=("release-artifacts/app-release.apk" "release-artifacts/latest.json")
+          # The app downloads ffmpeg from its own release (FfmpegPack.kt), so every release carries it.
+          assets=("release-artifacts/app-release.apk" "release-artifacts/latest.json" "release-artifacts/ffmpeg-arm64-v8a.zip")
           if [ -f release-artifacts/mapping.txt ]; then
             assets+=("release-artifacts/mapping.txt")
           fi

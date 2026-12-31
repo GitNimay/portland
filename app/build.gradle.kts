@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.android.application)
@@ -59,6 +60,8 @@ android {
     packaging {
         // yt-dlp's Python runtime is loaded from extracted files, not mapped from the APK.
         jniLibs.useLegacyPackaging = true
+        // Published builds fetch ffmpeg's libraries from their own release when first needed (FfmpegPack.kt).
+        if (ciVersion != null) jniLibs.excludes += "**/arm64-v8a/libffmpeg.zip.so"
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "DebugProbesKt.bin") // licence/debug leftovers of dependencies
     }
     // The app is English-only; dependencies bring dozens of unused translations.
@@ -98,6 +101,29 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
     testImplementation(libs.okhttp.mockwebserver)
+}
+
+// ffmpeg's libraries as the file CI publishes next to the APK (FfmpegPack.kt downloads it), taken from the same library
+// the app is built with. The unit tests check it against the hash the app expects.
+val ffmpegAar = configurations.create("ffmpegAar") { isTransitive = false }
+dependencies { ffmpegAar(libs.ytdl.ffmpeg) { artifact { type = "aar" } } }
+abstract class ExtractFfmpeg : DefaultTask() {
+    @get:InputFiles @get:PathSensitive(PathSensitivity.NONE) abstract val aar: ConfigurableFileCollection
+    @get:OutputFile abstract val pack: RegularFileProperty
+
+    @TaskAction
+    fun extract() = ZipFile(aar.singleFile).use { zip ->
+        zip.getInputStream(zip.getEntry("jni/arm64-v8a/libffmpeg.zip.so")).use { from -> pack.get().asFile.outputStream().use { from.copyTo(it) } }
+        Unit
+    }
+}
+val ffmpegPack = tasks.register<ExtractFfmpeg>("ffmpegPack") {
+    aar.from(ffmpegAar)
+    pack = layout.buildDirectory.file("outputs/ffmpeg/ffmpeg-arm64-v8a.zip")
+}
+tasks.withType<Test>().configureEach {
+    inputs.files(ffmpegPack)
+    systemProperty("ffmpeg.pack", layout.buildDirectory.file("outputs/ffmpeg/ffmpeg-arm64-v8a.zip").get().asFile.path)
 }
 
 // Baseline profile: the app's own hot code (feed, viewer, glass) compiled ahead of time at install, so the first

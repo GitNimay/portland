@@ -10,7 +10,6 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
@@ -27,11 +26,13 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Downloads the video behind a page link (YouTube, X, Instagram, TikTok, Reddit, Vimeo… anything yt-dlp knows)
- * as one mp4 with sound, on the phone itself. yt-dlp is bundled with its own Python and ffmpeg, and refreshes
+ * as one mp4 with sound, on the phone itself. yt-dlp is bundled with its own Python (and fetches ffmpeg when
+ * first needed, see [FfmpegPack]), and refreshes
  * itself daily (in [YtDlpUpdateWorker], never inside a download) because sites change faster than app releases.
  */
 object Video {
     private val setup = Mutex()
+    private val ffmpegSetup = Mutex()
     // Held briefly by each yt-dlp run to register itself, and by the updater for the whole update, so a run
     // never starts while yt-dlp's files are being replaced and an update never starts while a run is going.
     private val gate = Mutex()
@@ -40,6 +41,8 @@ object Video {
     private const val UPDATE_EVERY_MS = 24 * 60 * 60 * 1000L
     private const val GATE_WAIT_MS = 30_000L
     // Up to 1080p, H.264 + AAC first: every phone decodes it in hardware (YouTube otherwise picks AV1 or VP9).
+    private const val BEST = "bv*+ba/b"
+    private const val SINGLE = "b[ext=mp4]/b" // one file as the site has it: needs no ffmpeg
     private const val SORT = "res:1080,vcodec:h264,acodec:aac,ext:mp4:m4a"
 
     /**
@@ -51,19 +54,26 @@ object Video {
     suspend fun download(context: Context, url: String, dir: File): Downloaded? {
         prepare(context)
         dir.mkdirs()
+        val app = context.applicationContext
+        // Most links hold no video: ask yt-dlp before downloading ffmpeg for one.
+        if (!FfmpegPack.isHere(app) && videoError(fetch(url, dir, BEST, simulate = true).second) == null) return null
+        if (!ffmpeg(app)) {
+            val (got, err) = fetch(url, dir, SINGLE)
+            return got ?: throw Refused(videoError(err) ?: return null)
+        }
         // Best video + audio merged by ffmpeg into one mp4. Then, for a YouTube bot check, the android_vr client,
         // which YouTube checks less (360p at worst). Last, the best single file, which needs no ffmpeg (the
         // bundled ffmpeg is broken on some devices). A failed attempt can leave a silent video-only stream, so
         // each retry starts from an empty folder.
-        var error = fetch(url, dir, "bv*+ba/b", merge = true).let { (got, err) -> got?.let { return it }; err }
+        var error = fetch(url, dir, BEST, merge = true).let { (got, err) -> got?.let { return it }; err }
         if ("not a bot" in error) {
             dir.listFiles().orEmpty().forEach { it.delete() }
-            error = fetch(url, dir, "bv*+ba/b", merge = true, "youtube:player_client=android_vr")
+            error = fetch(url, dir, BEST, merge = true, "youtube:player_client=android_vr")
                 .let { (got, err) -> got?.let { return it }; err }
         }
         if (videoError(error) != null && "not a bot" !in error) {
             dir.listFiles().orEmpty().forEach { it.delete() }
-            error = fetch(url, dir, "b[ext=mp4]/b", merge = false).let { (got, err) -> got?.let { return it }; err }
+            error = fetch(url, dir, SINGLE).let { (got, err) -> got?.let { return it }; err }
         }
         throw Refused(videoError(error) ?: return null)
     }
@@ -71,19 +81,24 @@ object Video {
     /** The site has a video but would not give it; [message] says why, for the person who shared it. */
     class Refused(message: String) : Exception(message)
 
-    /** Runs yt-dlp once. Returns what it downloaded, or null and yt-dlp's last error line. */
+    /**
+     * Runs yt-dlp once. Returns what it downloaded, or null and yt-dlp's last error line. With [simulate] it only finds
+     * out whether there is something to download.
+     */
     private suspend fun fetch(
         url: String,
         dir: File,
         format: String,
-        merge: Boolean,
+        merge: Boolean = false,
         extractorArgs: String? = null,
+        simulate: Boolean = false,
     ): Pair<Downloaded?, String> {
         val request = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
             addOption("-f", format)
             addOption("-S", SORT)
             if (merge) addOption("--merge-output-format", "mp4")
+            if (simulate) addOption("--simulate")
             extractorArgs?.let { addOption("--extractor-args", it) }
             addOption("--write-thumbnail") // the site's own cover, used as the pin's preview
             addOption("--no-mtime")
@@ -125,7 +140,7 @@ object Video {
         return Downloaded(file, mime, cover) to ""
     }
 
-    /** Starts unpacking Python and ffmpeg now, so a link's first video does not wait for it. Cheap once done. */
+    /** Starts unpacking Python now, so a link's first video does not wait for it. Cheap once done. */
     suspend fun warm(context: Context) = prepare(context)
 
     /** Keeps yt-dlp fresh in the background, on its own schedule instead of inside a download. Cheap to call again. */
@@ -152,7 +167,7 @@ object Video {
         }
     }
 
-    /** Unpacks Python and ffmpeg once per process; cheap after that. */
+    /** Unpacks Python once per process; cheap after that. */
     private suspend fun prepare(context: Context) {
         if (ready) return
         val app = context.applicationContext
@@ -160,10 +175,16 @@ object Video {
             if (!ready) {
                 withContext(Dispatchers.IO) {
                     YoutubeDL.getInstance().init(app)
-                    FFmpeg.getInstance().init(app)
                 }
                 ready = true
             }
+        }
+    }
+
+    /** Gets ffmpeg ready, downloading it the first time. False when it could not be; the next video tries again. */
+    private suspend fun ffmpeg(app: Context): Boolean = ffmpegSetup.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching { FfmpegPack.install(app) }.onFailure { Log.w("Video", "ffmpeg not available", it) }.isSuccess
         }
     }
 

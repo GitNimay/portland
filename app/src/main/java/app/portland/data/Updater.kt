@@ -137,7 +137,7 @@ object Updater {
                     val apk = apkFile(context, release)
                     // Anything else in the folder is an older build or its partial download.
                     dir(context).listFiles()?.forEach { if (it != apk && it.path != apk.path + ".part") it.delete() }
-                    downloadResumable(R2.base, release, apk)
+                    downloadResumable(R2.base, release.apk, release.sha256, apk)
                     metaFile(context).writeText(release.toJson())
                 }
                 _ready.value = release
@@ -234,17 +234,17 @@ object UpdatePolicy {
 }
 
 /**
- * Downloads [release] into [into], picking up from a `.part` left by an earlier, interrupted try (HTTP Range).
+ * Downloads [url] into [into], picking up from a `.part` left by an earlier, interrupted try (HTTP Range).
  * The file only takes its final name once its SHA-256 matches, so a half or tampered download is never offered.
  */
-internal fun downloadResumable(http: OkHttpClient, release: Release, into: File) {
+internal fun downloadResumable(http: OkHttpClient, url: String, sha256: String, into: File) {
     if (into.isFile) {
-        if (sha256Hex(into) == release.sha256) return
+        if (sha256Hex(into) == sha256) return
         into.delete()
     }
     val part = File(into.path + ".part")
     val have = if (part.isFile) part.length() else 0L
-    val request = Request.Builder().url(release.apk)
+    val request = Request.Builder().url(url)
         .apply { if (have > 0) header("Range", "bytes=$have-") }
         .build()
     http.newCall(request).execute().use { r ->
@@ -257,11 +257,11 @@ internal fun downloadResumable(http: OkHttpClient, release: Release, into: File)
             else -> throw IOException("download ${r.code}")
         }
     }
-    if (sha256Hex(part) != release.sha256) {
+    if (sha256Hex(part) != sha256) {
         part.delete()
-        throw IOException("checksum mismatch for ${release.versionName}")
+        throw IOException("checksum mismatch for ${into.name}")
     }
-    if (!part.renameTo(into)) throw IOException("could not move update into place")
+    if (!part.renameTo(into)) throw IOException("could not move ${into.name} into place")
 }
 
 /** Runs [Updater.check] off the screen, so a download survives the app closing; retries with backoff. */

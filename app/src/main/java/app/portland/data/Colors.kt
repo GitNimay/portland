@@ -5,10 +5,22 @@ package app.portland.data
  * and the names that cover enough of the image are stored on the pin so "blue" finds every blue pin.
  */
 object Colors {
-    /** The searchable colour names. */
-    private val names = setOf(
+    /** The searchable colour names. A pixel's bucket is an index into this; the neutrals come last. */
+    private val names = arrayOf(
         "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "brown", "black", "gray", "white",
     )
+    private const val RED = 0
+    private const val ORANGE = 1
+    private const val YELLOW = 2
+    private const val GREEN = 3
+    private const val TEAL = 4
+    private const val BLUE = 5
+    private const val PURPLE = 6
+    private const val PINK = 7
+    private const val BROWN = 8
+    private const val BLACK = 9
+    private const val GRAY = 10
+    private const val WHITE = 11
 
     private val aliases = mapOf(
         "grey" to "gray", "silver" to "gray", "violet" to "purple", "lavender" to "purple", "lilac" to "purple",
@@ -31,31 +43,34 @@ object Colors {
 
     /** Names of the colours covering enough of [pixels] (ARGB), most dominant first. */
     fun of(pixels: IntArray): List<String> {
-        val counts = HashMap<String, Int>()
+        val counts = IntArray(names.size)
+        var total = 0
         for (c in pixels) {
             if ((c ushr 24) < 128) continue // transparent pixels say nothing about the image
-            val n = name((c shr 16) and 255, (c shr 8) and 255, c and 255)
-            counts[n] = (counts[n] ?: 0) + 1
+            counts[bucket((c shr 16) and 255, (c shr 8) and 255, c and 255)]++
+            total++
         }
-        val total = counts.values.sum().takeIf { it > 0 } ?: return emptyList()
-        return counts.entries
+        if (total == 0) return emptyList()
+        return names.indices
             // A small accent of colour is what the eye remembers; neutrals must dominate to count.
-            .filter { (n, k) -> k.toFloat() / total >= if (n == "black" || n == "white" || n == "gray") 0.2f else 0.05f }
-            .sortedByDescending { it.value }
-            .map { it.key }
+            .filter { counts[it].toFloat() / total >= if (it >= BLACK) 0.2f else 0.05f }
+            .sortedByDescending { counts[it] }
+            .map { names[it] }
     }
 
+    internal fun name(r: Int, g: Int, b: Int): String = names[bucket(r, g, b)]
+
     /** The bucket for one sRGB pixel, by hue, saturation and value. */
-    internal fun name(r: Int, g: Int, b: Int): String {
+    private fun bucket(r: Int, g: Int, b: Int): Int {
         val max = maxOf(r, g, b)
         val min = minOf(r, g, b)
         val v = max / 255f
         val s = if (max == 0) 0f else (max - min).toFloat() / max
-        if (v < 0.18f) return "black"
+        if (v < 0.18f) return BLACK
         if (s < 0.16f || (s < 0.28f && v < 0.35f)) return when {
-            v > 0.86f -> "white"
-            v < 0.3f -> "black"
-            else -> "gray"
+            v > 0.86f -> WHITE
+            v < 0.3f -> BLACK
+            else -> GRAY
         }
         val d = (max - min).toFloat()
         val h = when (max) {
@@ -64,14 +79,14 @@ object Colors {
             else -> 60f * ((r - g) / d + 4f)
         }.let { if (it < 0) it + 360f else it }
         return when {
-            h < 15f || h >= 345f -> if (v > 0.8f && s < 0.45f) "pink" else if (v < 0.5f) "brown" else "red"
-            h < 45f -> if (v < 0.65f) "brown" else "orange"
-            h < 68f -> if (v < 0.5f) "green" else "yellow" // dark yellow reads as olive
-            h < 165f -> "green"
-            h < 195f -> "teal"
-            h < 255f -> "blue"
-            h < 290f -> "purple"
-            else -> "pink"
+            h < 15f || h >= 345f -> if (v > 0.8f && s < 0.45f) PINK else if (v < 0.5f) BROWN else RED
+            h < 45f -> if (v < 0.65f) BROWN else ORANGE
+            h < 68f -> if (v < 0.5f) GREEN else YELLOW // dark yellow reads as olive
+            h < 165f -> GREEN
+            h < 195f -> TEAL
+            h < 255f -> BLUE
+            h < 290f -> PURPLE
+            else -> PINK
         }
     }
 }

@@ -24,6 +24,7 @@ class UpdateDownloadTest {
     private val http = OkHttpClient()
 
     private fun release(url: String, bytes: ByteArray = apk) = Release(192, "1.0.192", url, sha256Hex(bytes))
+    private fun downloadResumable(http: OkHttpClient, r: Release, into: File) = downloadResumable(http, r.apk, r.sha256, into)
     private fun body(bytes: ByteArray) = Buffer().write(bytes)
     private fun target() = File(tmp.root, "portland.apk")
     private fun part() = File(tmp.root, "portland.apk.part")

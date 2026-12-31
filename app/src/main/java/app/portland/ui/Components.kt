@@ -10,6 +10,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -413,24 +414,16 @@ fun PinCard(
     val p = LocalPalette.current
     val store = LocalContext.current.store
     val request = rememberCardThumb(pin.id, remember(pin.id) { store.thumb(pin) })
-    var loaded by remember(pin.id) { mutableStateOf(false) }
+    val loaded = remember(pin.id) { mutableStateOf(false) } // read by the shimmer alone, never in composition
     // Before the thumbnail lands the card is a quiet wash of the image's own dominant colour, so the feed already
     // reads as the pictures to come and each one fades into its own hue.
     val tint = remember(pin.colors, p) { Color(Placeholder.argb(pin.colors, p.dark, p.canvas.toArgb())) }
     val press = remember { MutableInteractionSource() }
-    val pressed by press.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, Motion.press(), label = "press")
-    // A picked pin sinks into its slot, like a pressed key that stays down.
-    val inset by animateFloatAsState(
-        if (selected) 0.9f else 1f,
-        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
-        label = "selected",
-    )
     val longClick = onLongClick // not shadowed by the semantics action of the same name below
     // Very tall images are capped like a feed would; the viewer shows them whole.
     val ratio = (pin.w.toFloat() / pin.h.coerceAtLeast(1)).coerceIn(0.45f, 2f)
 
-    Column(modifier.graphicsLayer { scaleX = scale; scaleY = scale }) {
+    Column(modifier.pressScale(press, 0.96f)) {
         Box(
             Modifier
                 .fillMaxWidth()
@@ -455,17 +448,18 @@ fun PinCard(
             Box(
                 Modifier
                     .matchParentSize()
-                    .graphicsLayer { scaleX = inset; scaleY = inset }
+                    // A picked pin sinks into its slot, like a pressed key that stays down.
+                    .springScale(pin.id, if (selected) 0.9f else 1f, PickSpring)
                     .sharedPin(pin.id)
                     .clip(CardShape)
                     .background(tint)
-                    .then(if (loaded) Modifier else Modifier.shimmer(p.shimmer)),
+                    .shimmer(p.shimmer) { loaded.value },
             ) {
                 AsyncImage(
                     model = request,
                     contentDescription = pin.note.ifBlank { null },
                     contentScale = ContentScale.Crop,
-                    onState = { loaded = it is AsyncImagePainter.State.Success || it is AsyncImagePainter.State.Error },
+                    onState = { loaded.value = it is AsyncImagePainter.State.Success || it is AsyncImagePainter.State.Error },
                     modifier = Modifier.matchParentSize(),
                 )
                 if (pin.video) {
@@ -493,26 +487,52 @@ fun PinCard(
         val label = pin.note.ifBlank { pin.caption.orEmpty() }
         val describing = label.isBlank() && pin.caption == null && Captions.enabled &&
             System.currentTimeMillis() - pin.createdAt < DESCRIBING_MS
-        AnimatedContent(
-            targetState = if (describing) DESCRIBING else label,
-            transitionSpec = {
-                fadeIn(tween(320, delayMillis = 80)) togetherWith fadeOut(tween(120)) using SizeTransform(clip = false)
-            },
-            label = "label",
-        ) { text ->
-            when {
-                text == DESCRIBING -> SkeletonLine(0.7f)
-                text.isNotBlank() -> Text(
-                    text,
-                    style = Type.footnote,
-                    color = p.ink2,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 8.dp),
-                )
-            }
-        }
+        CardLabel(if (describing) DESCRIBING else label)
     }
+}
+
+private val PickSpring = spring<Float>(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
+
+/**
+ * A card's line of text, cross-fading when it changes. Few cards' text ever does while they are on screen, so the
+ * transition is only set up for one that did: the rest are plain text, which is much of what a scroll composes.
+ */
+@Composable
+private fun CardLabel(text: String) {
+    val first = remember { text }
+    val changed = remember { Latch() }
+    if (text != first) changed.set = true
+    if (!changed.set) {
+        LabelLine(text)
+        return
+    }
+    val state = remember { MutableTransitionState(first) }
+    state.targetState = text
+    rememberTransition(state, label = "label").AnimatedContent(
+        transitionSpec = {
+            fadeIn(tween(320, delayMillis = 80)) togetherWith fadeOut(tween(120)) using SizeTransform(clip = false)
+        },
+    ) { LabelLine(it) }
+}
+
+@Composable
+private fun LabelLine(text: String) {
+    when {
+        text == DESCRIBING -> SkeletonLine(0.7f)
+        text.isNotBlank() -> Text(
+            text,
+            style = Type.footnote,
+            color = LocalPalette.current.ink2,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 8.dp),
+        )
+    }
+}
+
+/** Plain (not snapshot) memory of something having happened: written in composition, never observed. */
+private class Latch {
+    var set = false
 }
 
 private val VideoBadgeStyle = Type.footnote.copy(fontWeight = FontWeight.Medium).digits()
@@ -523,8 +543,15 @@ private const val DESCRIBING = "\u0000describing"
 
 @Composable
 private fun SelectMark(visible: Boolean, selected: Boolean, modifier: Modifier) {
+    // Nothing at all until the first selection: browsing should not pay for it on every card.
+    val first = remember { visible }
+    val used = remember { Latch() }
+    if (visible) used.set = true
+    if (!used.set) return
+    val state = remember { MutableTransitionState(first) } // a card scrolling in mid-selection just has its mark
+    state.targetState = visible
     AnimatedVisibility(
-        visible,
+        state,
         modifier,
         enter = scaleIn(spring(stiffness = Spring.StiffnessMedium), initialScale = 0.5f) + fadeIn(tween(120)),
         exit = scaleOut(Motion.dismiss(), targetScale = 0.5f) + fadeOut(tween(120)),

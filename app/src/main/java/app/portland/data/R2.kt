@@ -78,6 +78,14 @@ class R2Client(val config: R2Config, val endpoint: HttpUrl = R2Config.endpoint(c
 
     private fun owns(url: HttpUrl) = url.host == endpoint.host && url.port == endpoint.port
 
+    // The key that signs is the same all day (UTC), so a screenful of thumbnails derives it once, not once each.
+    @Volatile private var signing: DayKey? = null
+
+    private fun signingKey(date: String): ByteArray {
+        signing?.let { if (it.date == date) return it.key }
+        return signingKey(config.secretAccessKey, date, REGION, SERVICE).also { signing = DayKey(date, it) }
+    }
+
     /** [request] with SigV4 headers when it is for this bucket's host. */
     fun sign(request: Request, now: Instant = Instant.now()): Request {
         if (!owns(request.url)) return request
@@ -97,7 +105,7 @@ class R2Client(val config: R2Config, val endpoint: HttpUrl = R2Config.endpoint(c
             payloadHash = payloadHash,
             amzDate = amzDate,
             accessKey = config.accessKeyId,
-            secretKey = config.secretAccessKey,
+            signingKey = signingKey(amzDate.take(8)),
             region = REGION,
             service = SERVICE,
         )
@@ -212,6 +220,8 @@ class R2Client(val config: R2Config, val endpoint: HttpUrl = R2Config.endpoint(c
     }
 }
 
+private class DayKey(val date: String, val key: ByteArray)
+
 /**
  * The connected bucket, if any. [http] is the one client everything shares (Coil, ExoPlayer, sync, link
  * downloads): it signs requests to the connected bucket and leaves every other host alone, so switching buckets
@@ -261,30 +271,43 @@ object R2 {
     suspend fun list(prefix: String) = connected().list(prefix)
 }
 
-private val CONTENTS_REGEX = Regex("<Contents>(.*?)</Contents>", RegexOption.DOT_MATCHES_ALL)
-private val KEY_REGEX = Regex("<Key>([^<]*)</Key>")
-private val LAST_MODIFIED_REGEX = Regex("<LastModified>([^<]*)</LastModified>")
-private val SIZE_REGEX = Regex("<Size>([^<]*)</Size>")
-private val TRUNCATED_REGEX = Regex("<IsTruncated>([^<]*)</IsTruncated>")
-private val NEXT_TOKEN_REGEX = Regex("<NextContinuationToken>([^<]*)</NextContinuationToken>")
 private val WS_REGEX = Regex("\\s+")
 
 /** One ListObjectsV2 page: its objects, and the continuation token when there are more. */
 internal fun parseList(xml: String): Pair<List<R2Object>, String?> {
-    val items = CONTENTS_REGEX.findAll(xml).mapNotNull { m ->
-        val body = m.groupValues[1]
-        val key = KEY_REGEX.find(body)?.groupValues?.get(1)?.xmlUnescape() ?: return@mapNotNull null
-        R2Object(
+    val items = ArrayList<R2Object>()
+    var at = 0
+    while (true) {
+        val start = xml.indexOf("<Contents>", at)
+        val end = if (start < 0) -1 else xml.indexOf("</Contents>", start)
+        if (end < 0) break
+        at = end
+        val key = xml.element("Key", start, end)?.xmlUnescape() ?: continue
+        items += R2Object(
             key,
-            LAST_MODIFIED_REGEX.find(body)?.groupValues?.get(1)?.let { Instant.parse(it).toEpochMilli() } ?: 0L,
-            SIZE_REGEX.find(body)?.groupValues?.get(1)?.trim()?.toLongOrNull() ?: 0L,
+            xml.element("LastModified", start, end)?.let { Instant.parse(it).toEpochMilli() } ?: 0L,
+            xml.element("Size", start, end)?.trim()?.toLongOrNull() ?: 0L,
         )
-    }.toList()
-    val more = TRUNCATED_REGEX.find(xml)?.groupValues?.get(1) == "true"
-    return items to if (more) NEXT_TOKEN_REGEX.find(xml)?.groupValues?.get(1)?.xmlUnescape() else null
+    }
+    val more = xml.element("IsTruncated", 0, xml.length) == "true"
+    return items to if (more) xml.element("NextContinuationToken", 0, xml.length)?.xmlUnescape() else null
 }
 
-private fun String.xmlUnescape() =
+/** The text of the first <[name]> between [from] and [to] that holds only text, or null. */
+private fun String.element(name: String, from: Int, to: Int): String? {
+    val open = "<$name>"
+    var start = indexOf(open, from)
+    while (start in 0 until to) {
+        start += open.length
+        val end = indexOf('<', start)
+        if (end < 0 || end >= to) return null
+        if (startsWith("</$name>", end)) return substring(start, end)
+        start = indexOf(open, end)
+    }
+    return null
+}
+
+private fun String.xmlUnescape() = if ('&' !in this) this else
     replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 
 /** Pure SigV4 math, kept free of Android so it is unit-testable. Returns the Authorization header value. */
@@ -296,16 +319,13 @@ internal fun sign(
     payloadHash: String,
     amzDate: String,
     accessKey: String,
-    secretKey: String,
+    signingKey: ByteArray,
     region: String,
     service: String,
 ): String {
-    val signedNames = headers.keys.map { it.lowercase(Locale.US) }.sorted()
-    val canonicalHeaders = signedNames.joinToString("") { name ->
-        val value = headers.entries.first { it.key.equals(name, ignoreCase = true) }.value
-        "$name:${value.trim().replace(WS_REGEX, " ")}\n"
-    }
-    val signedHeaders = signedNames.joinToString(";")
+    val sorted = headers.entries.map { it.key.lowercase(Locale.US) to it.value }.sortedBy { it.first }
+    val canonicalHeaders = sorted.joinToString("") { (name, value) -> "$name:${value.trim().replace(WS_REGEX, " ")}\n" }
+    val signedHeaders = sorted.joinToString(";") { it.first }
     val canonicalQuery = query.entries.sortedBy { it.key }
         .joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
     val canonicalRequest = "$method\n$path\n$canonicalQuery\n$canonicalHeaders\n$signedHeaders\n$payloadHash"
@@ -313,13 +333,14 @@ internal fun sign(
     val date = amzDate.take(8)
     val scope = "$date/$region/$service/aws4_request"
     val stringToSign = "AWS4-HMAC-SHA256\n$amzDate\n$scope\n${sha256Hex(canonicalRequest.toByteArray())}"
-    val signature = hmac(
-        hmac(hmac(hmac("AWS4$secretKey".toByteArray(), date), region), service),
-        "aws4_request",
-    ).let { hmac(it, stringToSign) }.toHex()
+    val signature = hmac(signingKey, stringToSign).toHex()
 
     return "AWS4-HMAC-SHA256 Credential=$accessKey/$scope, SignedHeaders=$signedHeaders, Signature=$signature"
 }
+
+/** The SigV4 key for one [date] (yyyyMMdd): what [sign] signs with. */
+internal fun signingKey(secretKey: String, date: String, region: String, service: String): ByteArray =
+    hmac(hmac(hmac(hmac("AWS4$secretKey".toByteArray(), date), region), service), "aws4_request")
 
 /** RFC 3986 percent-encoding (S3 canonical form; spaces are %20, not +). */
 private fun enc(s: String): String = buildString {

@@ -52,8 +52,14 @@ class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
         if (!R2.enabled) return Result.success() // disconnected since this run was queued
         val store = (applicationContext as App).store
         return try {
-            uploadPins(store)
-            purgeDeleted(store)
+            // Both mark their progress lazily, pin by pin: whatever stops them, what they did is saved before moving on
+            // (a phone copy must never go while the file on disk still says the pin is not in R2).
+            try {
+                uploadPins(store)
+                purgeDeleted(store)
+            } finally {
+                store.flush()
+            }
             // Only a library known to be complete may decide what is an orphan, so no sweep without a readable index.
             if (syncIndex(store)) {
                 runCatching { sweepOrphans(store) }.onFailure { if (it is CancellationException) throw it; Log.w("Sync", "orphan sweep failed", it) } // housekeeping; never fails the sync
@@ -80,7 +86,7 @@ class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             Cloud.addStored(applicationContext, media.length() + (thumb?.length() ?: 0L))
 
             var gone = false
-            store.update(sync = false) { lib ->
+            store.update(sync = false, lazy = true) { lib ->
                 if (lib.pins.none { it.id == pin.id }) {
                     gone = true
                     lib
@@ -98,7 +104,7 @@ class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
     private suspend fun purgeDeleted(store: Store) {
         for (key in store.library.value.purge) {
             R2.delete(key)
-            store.update(sync = false) { it.copy(purge = it.purge - key) }
+            store.update(sync = false, lazy = true) { it.copy(purge = it.purge - key) }
         }
     }
 

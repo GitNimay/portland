@@ -16,6 +16,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -31,7 +33,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.FutureTask
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Single source of truth. The library is held in memory, persisted as one JSON file,
@@ -47,8 +48,12 @@ class Store(private val app: Context) {
     // library.json is read and parsed on its own thread from the moment the store is made (Application.onCreate),
     // so a large library no longer holds up the start: the parse overlaps the activity being created. The first
     // reader (usually the first frame) waits only for whatever is left of it, and gets exactly what load() returns.
-    // The saved R2 bucket is read first on the same thread, so every pin URL made from the library points at it.
-    private val loading = FutureTask { Cloud.load(app); load() }.also { Thread(it, "library-load").start() }
+    // The saved R2 bucket is read next to it (opening its keys goes through the Keystore, which can take as long as the
+    // library itself) and waited for, so every pin URL made from the library points at it.
+    private val loading = FutureTask {
+        val cloud = FutureTask { Cloud.load(app) }.also { Thread(it, "cloud-load").start() }
+        load().also { cloud.get() }
+    }.also { Thread(it, "library-load").start() }
     private val state by lazy { MutableStateFlow(loading.get()) }
     private val _importing = MutableStateFlow(0)
     private val scope = CoroutineScope(
@@ -116,34 +121,33 @@ class Store(private val app: Context) {
         forget(pin.id)
     }
 
-    /** Applies [change] atomically, persists it and, unless [sync] is false, schedules a sync. */
-    suspend fun update(sync: Boolean = true, change: (Library) -> Library) {
+    /**
+     * Applies [change] atomically, persists it and, unless [sync] is false, schedules a sync. A [lazy] change is live at
+     * once like any other but reaches the disk up to [LAZY_SAVE_MS] later, sharing that save with the changes around it:
+     * only for marks that a crash may lose, because the work behind them would simply be done again. Workers that make
+     * such changes end with [flush].
+     */
+    suspend fun update(sync: Boolean = true, lazy: Boolean = false, change: (Library) -> Library) {
         // The state lock covers only the in-memory swap, so the next change never waits behind a disk write.
         val mine = lock.withLock {
             val next = change(state.value)
             if (next == state.value) return@withLock 0L
             state.value = next
-            version.incrementAndGet() // after the swap: a save that reads this version also reads this state
+            saves.changed()
         }
         if (mine == 0L) return
         // The new state is already live in memory; finish writing it even if the caller is cancelled meanwhile.
-        withContext(NonCancellable) { persist(mine) }
+        if (lazy) saves.soon() else withContext(NonCancellable) { saves.commit(mine) }
         if (sync) Sync.schedule(app)
     }
 
-    // Group commit: saves run one at a time and always write the newest state, so changes that pile up while a
-    // save is in flight (a burst of captions, an upload pass) share the next one instead of rewriting the file each.
-    private val saveLock = Mutex()
-    private val version = AtomicLong()
-    private var savedVersion = 0L // guarded by saveLock
+    /** Puts every change made so far on disk, [update]'s lazy ones included. */
+    suspend fun flush() = withContext(NonCancellable) { saves.flush() }
 
-    /** Returns once [mine] (a version from [update]) is on disk, or a save has been tried and failed. */
-    private suspend fun persist(mine: Long) = saveLock.withLock {
-        if (savedVersion >= mine) return@withLock // a save that began after this change already wrote it
-        val covered = version.get() // read before the state: the save below includes at least this much
+    private val saves = SaveQueue(scope, LAZY_SAVE_MS) {
         val lib = state.value
         // A full disk must not kill the caller; the change stays in memory and the next save retries.
-        val ok = withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             try {
                 save(lib)
                 true
@@ -153,7 +157,6 @@ class Store(private val app: Context) {
                 false
             }
         }
-        if (ok) savedVersion = covered
     }
 
     suspend fun add(uris: List<Uri>, boardId: String?) {
@@ -162,12 +165,16 @@ class Store(private val app: Context) {
         try {
             val now = System.currentTimeMillis()
             // Newest-first ordering by createdAt; the first picked item lands on top.
-            val pins = withContext(Dispatchers.IO) {
-                uris.mapIndexedNotNull { i, uri ->
-                    runCatching { import(uri, boardId, now - i) }
-                        .onFailure { Log.w("Store", "import failed: $uri", it) }
-                        .getOrNull()
-                }
+            // A few at a time: decoding is most of the work, and a phone has cores to spare for it but not the memory
+            // for a whole selection at once.
+            val pins = withContext(Dispatchers.IO.limitedParallelism(IMPORTS_AT_ONCE)) {
+                uris.mapIndexed { i, uri ->
+                    async {
+                        runCatching { import(uri, boardId, now - i) }
+                            .onFailure { Log.w("Store", "import failed: $uri", it) }
+                            .getOrNull()
+                    }
+                }.awaitAll().filterNotNull()
             }
             if (pins.isNotEmpty()) {
                 update { it.copy(pins = pins + it.pins) }
@@ -182,8 +189,8 @@ class Store(private val app: Context) {
         lib.copy(pins = lib.pins.map { if (it.id == id && it.note != note) it.copy(note = note, updatedAt = System.currentTimeMillis()) else it })
     }
 
-    /** Sets the AI description once; a pin that already has one keeps it. */
-    suspend fun setCaption(id: String, caption: String) = update { lib ->
+    /** Sets the AI description once; a pin that already has one keeps it. Saved lazily: see [update]. */
+    suspend fun setCaption(id: String, caption: String) = update(lazy = true) { lib ->
         lib.copy(pins = lib.pins.map { if (it.id == id && it.caption == null) it.copy(caption = caption, updatedAt = System.currentTimeMillis()) else it })
     }
 
@@ -387,5 +394,7 @@ class Store(private val app: Context) {
     private companion object {
         const val THUMB_SHORT = 560
         const val THUMB_MAX = 1120
+        const val IMPORTS_AT_ONCE = 3
+        const val LAZY_SAVE_MS = 5_000L
     }
 }

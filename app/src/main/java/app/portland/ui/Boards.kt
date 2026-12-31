@@ -1,10 +1,8 @@
 package app.portland.ui
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +40,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -125,11 +124,9 @@ fun BoardsGrid(
 private fun NewBoardCell(onClick: () -> Unit) {
     val p = LocalPalette.current
     val press = remember { MutableInteractionSource() }
-    val pressed by press.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, Motion.press(), label = "press")
     Column(
         Modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .pressScale(press, 0.96f)
             .clickable(interactionSource = press, indication = null, onClickLabel = "New board", onClick = onClick),
     ) {
         Box(
@@ -147,12 +144,10 @@ private fun NewBoardCell(onClick: () -> Unit) {
 private fun BoardCell(board: Board, pins: List<Pin>, onClick: () -> Unit) {
     val p = LocalPalette.current
     val press = remember { MutableInteractionSource() }
-    val pressed by press.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, Motion.press(), label = "press")
 
     Column(
         Modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .pressScale(press, 0.96f)
             .clickable(interactionSource = press, indication = null, onClickLabel = board.name, onClick = onClick),
     ) {
         Row(Modifier.fillMaxWidth().aspectRatio(1f).clip(CardShape).background(p.fill)) {
@@ -188,14 +183,14 @@ private fun BoardCell(board: Board, pins: List<Pin>, onClick: () -> Unit) {
 private fun CoverCell(pin: Pin?, modifier: Modifier) {
     val p = LocalPalette.current
     val store = LocalContext.current.store
-    var loaded by remember(pin?.id) { mutableStateOf(false) }
-    Box(if (pin == null || loaded) modifier else modifier.shimmer(p.shimmer)) {
+    val loaded = remember(pin?.id) { mutableStateOf(false) }
+    Box(if (pin == null) modifier else modifier.shimmer(p.shimmer) { loaded.value }) {
         if (pin != null) {
             AsyncImage(
                 model = remember(pin.id) { store.thumb(pin) },
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                onState = { loaded = it is AsyncImagePainter.State.Success || it is AsyncImagePainter.State.Error },
+                onState = { loaded.value = it is AsyncImagePainter.State.Success || it is AsyncImagePainter.State.Error },
                 modifier = Modifier.matchParentSize(),
             )
         }
@@ -225,10 +220,13 @@ fun BoardScreen(id: String) {
     val grid = rememberLazyStaggeredGridState()
     var headerHeight by remember { mutableIntStateOf(0) }
     var largeHeight by remember { mutableIntStateOf(0) }
-    // Read synchronously during layout/draw so header collapse never lags a frame behind the grid.
-    val shift = { grid.headerScroll().coerceAtMost(largeHeight.toFloat()) }
+    // Read synchronously during layout/draw so header collapse never lags a frame behind the grid. Derived, so once it
+    // has collapsed a scroll no longer touches the header at all.
+    val shifted = remember { derivedStateOf { grid.headerScroll().coerceAtMost(largeHeight.toFloat()) } }
+    val shift = { shifted.value }
     val progress = { if (largeHeight == 0) 0f else shift() / largeHeight }
     val edgePx = with(density) { 24.dp.toPx() }
+    val edge = remember(edgePx) { derivedStateOf { (grid.headerScroll() / edgePx).coerceIn(0f, 1f) } }
 
     LaunchedEffect(board) { if (board == null) nav.pop() }
     if (board == null) return
@@ -258,7 +256,7 @@ fun BoardScreen(id: String) {
                     val pl = m.measure(Constraints.fixed(c.maxWidth, h))
                     layout(pl.width, pl.height) { pl.place(0, 0) }
                 }
-                .scrollEdge(backdrop) { (grid.headerScroll() / edgePx).coerceIn(0f, 1f) },
+                .scrollEdge(backdrop) { edge.value },
         )
         // Pinned header: glass buttons over a large title that collapses into the bar.
         Column(
